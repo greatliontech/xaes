@@ -1,0 +1,937 @@
+package xaes
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha3"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"io"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+func mustHex(t testing.TB, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// refXAES256GCMSeal is an independent clean-room reference implementation of
+// C2SP XAES-256-GCM (https://c2sp.org/XAES-256-GCM) directly from the
+// specification equations, sharing zero code with Cipher.
+func refXAES256GCMSeal(t testing.TB, key, nonce, plaintext, aad []byte) []byte {
+	t.Helper()
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var l [16]byte
+	block.Encrypt(l[:], make([]byte, 16))
+	msb := l[0] >> 7
+	var k1 [16]byte
+	for i := 0; i < 15; i++ {
+		k1[i] = (l[i] << 1) | (l[i+1] >> 7)
+	}
+	k1[15] = (l[15] << 1) ^ (msb * 0x87)
+
+	var m1, m2 [16]byte
+	copy(m1[:4], []byte{0x00, 0x01, 'X', 0x00})
+	copy(m1[4:16], nonce[:12])
+	copy(m2[:4], []byte{0x00, 0x02, 'X', 0x00})
+	copy(m2[4:16], nonce[:12])
+	for i := 0; i < 16; i++ {
+		m1[i] ^= k1[i]
+		m2[i] ^= k1[i]
+	}
+	var kx [32]byte
+	block.Encrypt(kx[0:16], m1[:])
+	block.Encrypt(kx[16:32], m2[:])
+
+	sub, err := aes.NewCipher(kx[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return gcm.Seal(nil, nonce[12:24], plaintext, aad)
+}
+
+func runC2SPAccumulatedVector(t testing.TB, iterations int, makeCipher func(key []byte) *Cipher) [32]byte {
+	t.Helper()
+	// Sanity-check C2SP RNG prefix on a separate SHAKE-128 instance.
+	checkRNG := sha3.NewSHAKE128()
+	var prefix [16]byte
+	if _, err := checkRNG.Read(prefix[:]); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(prefix[:], mustHex(t, "7f9c2ba4e88f827d616045507605853e")) {
+		t.Fatalf("SHAKE-128 initial stream = %x, does not match C2SP spec", prefix)
+	}
+
+	rng := sha3.NewSHAKE128()
+	acc := sha3.NewSHAKE128()
+
+	var key [KeySize]byte
+	var nonce [NonceSize]byte
+	var lenByte [1]byte
+	var plainBuf [255]byte
+	var aadBuf [255]byte
+	var ctBuf []byte
+	var decBuf []byte
+
+	for i := 0; i < iterations; i++ {
+		if _, err := rng.Read(key[:]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rng.Read(nonce[:]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rng.Read(lenByte[:]); err != nil {
+			t.Fatal(err)
+		}
+		pLen := int(lenByte[0])
+		plain := plainBuf[:pLen]
+		if _, err := rng.Read(plain); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rng.Read(lenByte[:]); err != nil {
+			t.Fatal(err)
+		}
+		aLen := int(lenByte[0])
+		aad := aadBuf[:aLen]
+		if _, err := rng.Read(aad); err != nil {
+			t.Fatal(err)
+		}
+
+		c := makeCipher(key[:])
+		ctBuf = c.SealWithNonce(ctBuf[:0], nonce[:], plain, aad)
+		if _, err := acc.Write(ctBuf); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		decBuf, err = c.Open(decBuf[:0], nonce[:], ctBuf, aad)
+		if err != nil || !bytes.Equal(decBuf, plain) {
+			t.Fatalf("iter %d (pLen=%d, aLen=%d): Open failed: %v", i, pLen, aLen, err)
+		}
+	}
+
+	var digest [32]byte
+	if _, err := acc.Read(digest[:]); err != nil {
+		t.Fatal(err)
+	}
+	return digest
+}
+
+// TestOfficialC2SPVectors verifies byte-for-byte conformance against all
+// official C2SP XAES-256-GCM test vectors (https://c2sp.org/XAES-256-GCM):
+// Vector 1 (0x01*32, MSB(L)==0), Vector 2 (0x03*32, MSB(L)==1 0x87 reduction),
+// and the 10,000-iteration SHAKE-128 accumulated randomized test vector.
+func TestOfficialC2SPVectors(t *testing.T) {
+	k1Key := bytes.Repeat([]byte{0x01}, KeySize)
+	c1, err := New(k1Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantK1 := mustHex(t, "e531954aca063d5b8d9c47a47d4cc6f0")
+	if !bytes.Equal(c1.k1[:], wantK1) {
+		t.Fatalf("vector 1 K1 = %x, want %x", c1.k1, wantK1)
+	}
+
+	nonce := []byte("ABCDEFGHIJKLMNOPQRSTUVWX")
+	kx1 := c1.deriveSubkey([12]byte(nonce[:12]))
+	wantKX1 := mustHex(t, "c8612c9ed53fe43e8e005b828a1631a0bbcb6ab2f46514ec4f439fcfd0fa969b")
+	if !bytes.Equal(kx1[:], wantKX1) {
+		t.Fatalf("vector 1 KX = %x, want %x", kx1, wantKX1)
+	}
+
+	plain := []byte("XAES-256-GCM")
+	wantCT1 := mustHex(t, "ce546ef63c9cc60765923609b33a9a1974e96e52daf2fcf7075e2271")
+	gotCT1 := c1.SealWithNonce(nil, nonce, plain, nil)
+	if !bytes.Equal(gotCT1, wantCT1) {
+		t.Fatalf("vector 1 ciphertext = %x, want %x", gotCT1, wantCT1)
+	}
+	dec1, err := c1.Open(nil, nonce, gotCT1, nil)
+	if err != nil || !bytes.Equal(dec1, plain) {
+		t.Fatalf("vector 1 open = (%q, %v), want %q", dec1, err, plain)
+	}
+
+	k2Key := bytes.Repeat([]byte{0x03}, KeySize)
+	c2, err := New(k2Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aad2 := []byte("c2sp.org/XAES-256-GCM")
+	wantCT2 := mustHex(t, "986ec1832593df5443a179437fd083bf3fdb41abd740a21f71eb769d")
+	gotCT2 := c2.SealWithNonce(nil, nonce, plain, aad2)
+	if !bytes.Equal(gotCT2, wantCT2) {
+		t.Fatalf("vector 2 ciphertext = %x, want %x", gotCT2, wantCT2)
+	}
+	dec2, err := c2.Open(nil, nonce, gotCT2, aad2)
+	if err != nil || !bytes.Equal(dec2, plain) {
+		t.Fatalf("vector 2 open = (%q, %v), want %q", dec2, err, plain)
+	}
+	if _, err := c2.Open(nil, nonce, gotCT2, []byte("wrong-aad")); !errors.Is(err, ErrOpen) {
+		t.Fatalf("wrong AAD err = %v, want ErrOpen", err)
+	}
+	if _, err := c1.Open(nil, nonce, gotCT2, aad2); !errors.Is(err, ErrOpen) {
+		t.Fatalf("wrong key err = %v, want ErrOpen", err)
+	}
+
+	gotAcc := runC2SPAccumulatedVector(t, 10_000, func(key []byte) *Cipher {
+		c, cerr := New(key)
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		return c
+	})
+	wantAcc := mustHex(t, "e6b9edf2df6cec60c8cbd864e2211b597fb69a529160cd040d56c0c210081939")
+	if !bytes.Equal(gotAcc[:], wantAcc) {
+		t.Fatalf("10,000-iteration C2SP accumulated digest = %x, want %x", gotAcc, wantAcc)
+	}
+}
+
+// TestDenseLengthSweepAndReferenceOracle tests every consecutive integer
+// plaintext length in [0, 520] and every consecutive integer AAD length in
+// [0, 260] (zero skipped byte counts), plus multi-stride boundaries up to
+// 65,537 bytes, against the clean-room reference oracle.
+func TestDenseLengthSweepAndReferenceOracle(t *testing.T) {
+	key := bytes.Repeat([]byte{0xa5}, KeySize)
+	c, err := New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	maxBuf := make([]byte, 65537)
+	for i := range maxBuf {
+		maxBuf[i] = byte(i*29 + 11)
+	}
+	nonce := []byte("0123456789abcdefghijklmn")
+
+	plainLengths := make([]int, 0, 545)
+	for n := 0; n <= 520; n++ {
+		plainLengths = append(plainLengths, n)
+	}
+	plainLengths = append(plainLengths,
+		767, 768, 769,
+		1023, 1024, 1025,
+		2047, 2048, 2049,
+		4095, 4096, 4097,
+		8191, 8192, 8193,
+		65535, 65536, 65537,
+	)
+
+	var ns [NonceSize]byte
+	for _, pLen := range plainLengths {
+		aLen := (pLen * 7) % 261
+		plain := maxBuf[:pLen]
+		aad := maxBuf[100 : 100+aLen]
+
+		want := refXAES256GCMSeal(t, key, nonce, plain, aad)
+		got := c.SealWithNonce(nil, nonce, plain, aad)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("pLen=%d aLen=%d SealWithNonce != reference oracle", pLen, aLen)
+		}
+		opened, err := c.Open(nil, nonce, got, aad)
+		if err != nil || !bytes.Equal(opened, plain) {
+			t.Fatalf("pLen=%d aLen=%d Open failed: %v", pLen, aLen, err)
+		}
+
+		sealed, err := c.SealAppendNonce(nil, plain, aad, &ns)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantApp := refXAES256GCMSeal(t, key, ns[:], plain, aad)
+		if !bytes.Equal(sealed[:len(sealed)-NonceSize], wantApp) || !bytes.Equal(sealed[len(sealed)-NonceSize:], ns[:]) {
+			t.Fatalf("pLen=%d SealAppendNonce wire mismatch", pLen)
+		}
+		decApp, err := c.OpenSuffixNonce(nil, sealed, aad)
+		if err != nil || !bytes.Equal(decApp, plain) {
+			t.Fatalf("pLen=%d OpenSuffixNonce failed: %v", pLen, err)
+		}
+	}
+
+	// Exhaustive consecutive AAD lengths [0, 260] paired with both <8B and >8B partial plaintexts.
+	for _, pLen := range []int{0, 5, 8, 13, 128, 275} {
+		plain := maxBuf[:pLen]
+		for aLen := 0; aLen <= 260; aLen++ {
+			aad := maxBuf[:aLen]
+			want := refXAES256GCMSeal(t, key, nonce, plain, aad)
+			got := c.SealWithNonce(nil, nonce, plain, aad)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("pLen=%d aLen=%d AAD sweep mismatch", pLen, aLen)
+			}
+			dec, err := c.Open(nil, nonce, got, aad)
+			if err != nil || !bytes.Equal(dec, plain) {
+				t.Fatalf("pLen=%d aLen=%d AAD sweep Open failed: %v", pLen, aLen, err)
+			}
+		}
+	}
+}
+
+// TestExhaustiveSingleBitFlipSensitivity flips every single bit of the 256-bit
+// key, 192-bit nonce (N1 and N2), 128-bit authentication tag, multi-stride +
+// partial-tail ciphertext, and multi-stride + partial-tail AAD, plus length
+// truncation, zero-byte extension, and AAD/plaintext boundary shifts.
+func TestExhaustiveSingleBitFlipSensitivity(t *testing.T) {
+	key := make([]byte, KeySize)
+	for i := range key {
+		key[i] = byte(0x10 + i*3)
+	}
+	nonce := make([]byte, NonceSize)
+	for i := range nonce {
+		nonce[i] = byte(0xa0 + i*5)
+	}
+	// 275 = 256 + 16 + 3 (exercises 256B, 16B, and <8B partial tail).
+	plain := make([]byte, 275)
+	for i := range plain {
+		plain[i] = byte(i*19 + 1)
+	}
+	// 141 = 128 + 13 (exercises 128B and >8B partial tail).
+	aad := make([]byte, 141)
+	for i := range aad {
+		aad[i] = byte(i*37 + 9)
+	}
+
+	c, err := New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct := c.SealWithNonce(nil, nonce, plain, aad)
+
+	// 1. All 256 key bits.
+	for bit := 0; bit < KeySize*8; bit++ {
+		badKey := bytes.Clone(key)
+		badKey[bit/8] ^= 1 << (bit % 8)
+		cBad, cerr := New(badKey)
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		if _, oerr := cBad.Open(nil, nonce, ct, aad); !errors.Is(oerr, ErrOpen) {
+			t.Fatalf("key bit %d flip accepted: %v", bit, oerr)
+		}
+	}
+
+	// 2. All 192 nonce bits (N1[0..95] and N2[96..191]).
+	for bit := 0; bit < NonceSize*8; bit++ {
+		badNonce := bytes.Clone(nonce)
+		badNonce[bit/8] ^= 1 << (bit % 8)
+		if _, oerr := c.Open(nil, badNonce, ct, aad); !errors.Is(oerr, ErrOpen) {
+			t.Fatalf("nonce bit %d flip accepted: %v", bit, oerr)
+		}
+	}
+
+	// 3. All ciphertext + 128-bit tag bits.
+	for bit := 0; bit < len(ct)*8; bit++ {
+		badCT := bytes.Clone(ct)
+		badCT[bit/8] ^= 1 << (bit % 8)
+		if _, oerr := c.Open(nil, nonce, badCT, aad); !errors.Is(oerr, ErrOpen) {
+			t.Fatalf("ciphertext/tag bit %d (byte %d/%d) flip accepted: %v", bit, bit/8, len(ct), oerr)
+		}
+	}
+
+	// 4. All AAD bits.
+	for bit := 0; bit < len(aad)*8; bit++ {
+		badAAD := bytes.Clone(aad)
+		badAAD[bit/8] ^= 1 << (bit % 8)
+		if _, oerr := c.Open(nil, nonce, ct, badAAD); !errors.Is(oerr, ErrOpen) {
+			t.Fatalf("aad bit %d flip accepted: %v", bit, oerr)
+		}
+	}
+
+	// 5. Length framing: 1-byte zero extension/truncation and AAD/ciphertext block boundary swap.
+	if _, oerr := c.Open(nil, nonce, ct, aad[:len(aad)-1]); !errors.Is(oerr, ErrOpen) {
+		t.Fatalf("truncated AAD accepted: %v", oerr)
+	}
+	if _, oerr := c.Open(nil, nonce, ct, append(bytes.Clone(aad), 0x00)); !errors.Is(oerr, ErrOpen) {
+		t.Fatalf("0x00-extended AAD accepted: %v", oerr)
+	}
+	if _, oerr := c.Open(nil, nonce, ct[:len(ct)-1], aad); !errors.Is(oerr, ErrOpen) {
+		t.Fatalf("truncated ciphertext accepted: %v", oerr)
+	}
+	if _, oerr := c.Open(nil, nonce, append(bytes.Clone(ct), 0x00), aad); !errors.Is(oerr, ErrOpen) {
+		t.Fatalf("extended ciphertext accepted: %v", oerr)
+	}
+
+	// Zero-block length disambiguation: 16B AAD + 0B plain vs 0B AAD + 16B ciphertext.
+	zero16 := make([]byte, 16)
+	ctEmptyPlain := c.SealWithNonce(nil, nonce, nil, zero16)
+	spliced := append(bytes.Clone(zero16), ctEmptyPlain...)
+	if _, oerr := c.Open(nil, nonce, spliced, nil); !errors.Is(oerr, ErrOpen) {
+		t.Fatalf("AAD->ciphertext block splice accepted: %v", oerr)
+	}
+}
+
+func TestKeyAndNonceValidationAndIsolation(t *testing.T) {
+	// Every key length in [0, 64]: only 32 is valid.
+	for keyLen := 0; keyLen <= 64; keyLen++ {
+		k := bytes.Repeat([]byte{0x5a}, keyLen)
+		orig := bytes.Clone(k)
+		c, err := New(k)
+		if !bytes.Equal(k, orig) {
+			t.Fatalf("New mutated caller key slice of len %d", keyLen)
+		}
+		if keyLen == KeySize {
+			if err != nil || c == nil {
+				t.Fatalf("len=%d: New = (%v, %v), want valid Cipher", keyLen, c, err)
+			}
+		} else {
+			if !errors.Is(err, ErrInvalidKeySize) {
+				t.Fatalf("len=%d: New err = %v, want ErrInvalidKeySize", keyLen, err)
+			}
+		}
+	}
+
+	// Zeroing the caller's key buffer after New must not affect the Cipher,
+	// and newStdlibGCM must wipe its caller's subkey array in place.
+	subkey := [KeySize]byte{1, 2, 3, 4, 5}
+	_ = newStdlibGCM(&subkey)
+	if subkey != ([KeySize]byte{}) {
+		t.Fatalf("newStdlibGCM did not wipe subkey buffer: %x", subkey)
+	}
+
+	callerKey := bytes.Repeat([]byte{0x77}, KeySize)
+	savedKey := bytes.Clone(callerKey)
+	c, err := New(callerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(callerKey)
+
+	cRef, err := New(savedKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := c.SealAppendNonce(nil, []byte("secret-payload"), []byte("aad"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := cRef.OpenSuffixNonce(nil, sealed, []byte("aad"))
+	if err != nil || string(got) != "secret-payload" {
+		t.Fatalf("OpenSuffixNonce after caller key clear = (%q, %v)", got, err)
+	}
+
+	// Every nonce length in [0, 48]: only 24 is valid.
+	for nLen := 0; nLen <= 48; nLen++ {
+		if nLen == NonceSize {
+			continue
+		}
+		badNonce := make([]byte, nLen)
+		if _, err := c.Open(nil, badNonce, make([]byte, TagSize), nil); !errors.Is(err, ErrInvalidNonceSize) {
+			t.Fatalf("Open(nonceLen=%d) err = %v, want ErrInvalidNonceSize", nLen, err)
+		}
+		var panicVal any
+		func() {
+			defer func() {
+				panicVal = recover()
+			}()
+			_ = c.SealWithNonce(nil, badNonce, []byte("x"), nil)
+		}()
+		if panicVal == nil || panicVal == "" {
+			t.Fatalf("SealWithNonce(nonceLen=%d) panic = %v, want non-empty message", nLen, panicVal)
+		}
+	}
+
+	// Every truncated OpenSuffixNonce length in [0, Overhead-1] returns ErrOpen.
+	for sLen := 0; sLen < Overhead; sLen++ {
+		if _, err := c.OpenSuffixNonce(nil, make([]byte, sLen), nil); !errors.Is(err, ErrOpen) {
+			t.Fatalf("OpenSuffixNonce(len=%d) err = %v, want ErrOpen", sLen, err)
+		}
+	}
+	// Empty plaintext (40-byte Overhead output) round-trips cleanly and rejects tamper.
+	emptySealed, err := c.SealAppendNonce(nil, nil, []byte("empty-aad"), nil)
+	if err != nil || len(emptySealed) != Overhead {
+		t.Fatalf("empty SealAppendNonce = (len=%d, err=%v), want (%d, nil)", len(emptySealed), err, Overhead)
+	}
+	emptyOpen, err := c.OpenSuffixNonce(nil, emptySealed, []byte("empty-aad"))
+	if err != nil || len(emptyOpen) != 0 {
+		t.Fatalf("empty OpenSuffixNonce = (%x, %v), want empty", emptyOpen, err)
+	}
+	emptySealed[0] ^= 0x01
+	if _, err := c.OpenSuffixNonce(nil, emptySealed, []byte("empty-aad")); !errors.Is(err, ErrOpen) {
+		t.Fatalf("tampered 40-byte empty payload accepted: %v", err)
+	}
+}
+
+func TestBufferAliasingCapacityAndZeroAlloc(t *testing.T) {
+	key := bytes.Repeat([]byte{0x2b}, KeySize)
+	c, err := New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const hdrLen = 13
+	prefix := []byte("HDR_PREFIX_13")
+	plain := []byte("in-place-plaintext-payload-for-zero-alloc-and-cap-matrix")
+	aad := []byte("domain-aad-v1")
+
+	// 1. Pre-sized in-place seal + in-place open: must preserve prefix and do 0 allocs.
+	buf := make([]byte, hdrLen+len(plain), hdrLen+len(plain)+Overhead)
+	var nonceScratch [NonceSize]byte
+
+	allocs := testing.AllocsPerRun(100, func() {
+		copy(buf[:hdrLen], prefix)
+		copy(buf[hdrLen:hdrLen+len(plain)], plain)
+		sealed, serr := c.SealAppendNonce(buf[:hdrLen], buf[hdrLen:hdrLen+len(plain)], aad, &nonceScratch)
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		dec, oerr := c.OpenSuffixNonce(sealed[hdrLen:hdrLen], sealed[hdrLen:], aad)
+		if oerr != nil || !bytes.Equal(dec, plain) {
+			t.Fatalf("in-place OpenSuffixNonce = (%q, %v)", dec, oerr)
+		}
+		if !bytes.Equal(sealed[:hdrLen], prefix) {
+			t.Fatalf("prefix clobbered: %q", sealed[:hdrLen])
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("in-place SealAppendNonce + OpenSuffixNonce allocated %v allocs/op, want 0", allocs)
+	}
+
+	// Allocating SealAppendNonce(nil, plain, aad, &nonceScratch) must make
+	// exactly 1 slice allocation sized for plaintext + Overhead (never a second
+	// reallocation when appending the 24-byte nonce trailer).
+	allocsGrow := testing.AllocsPerRun(100, func() {
+		_, serr := c.SealAppendNonce(nil, plain, aad, &nonceScratch)
+		if serr != nil {
+			t.Fatal(serr)
+		}
+	})
+	if allocsGrow != 1 {
+		t.Fatalf("SealAppendNonce(nil, ...) allocated %v allocs/op, want 1", allocsGrow)
+	}
+
+	// 2. Capacity boundary matrix around need = hdrLen + len(plain) + Overhead:
+	//    exact-1 (must grow cleanly even when plain aliases tight[hdrLen:]), exact, and excess.
+	need := hdrLen + len(plain) + Overhead
+	for _, capBytes := range []int{hdrLen + len(plain), need - 1, need, need + 64} {
+		backing := make([]byte, hdrLen+len(plain), capBytes)
+		copy(backing[:hdrLen], prefix)
+		copy(backing[hdrLen:], plain)
+		var scPtr *[NonceSize]byte
+		if capBytes >= need {
+			scPtr = &nonceScratch
+		}
+		sealed, err := c.SealAppendNonce(backing[:hdrLen], backing[hdrLen:], aad, scPtr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if capBytes >= need && &sealed[0] != &backing[0] {
+			t.Fatalf("cap=%d >= need=%d reallocated unexpectedly", capBytes, need)
+		}
+		if !bytes.Equal(sealed[:hdrLen], prefix) {
+			t.Fatalf("cap=%d prefix mismatch", capBytes)
+		}
+		dec, err := c.OpenSuffixNonce(bytes.Clone(prefix), sealed[hdrLen:], aad)
+		if err != nil || !bytes.Equal(dec[:hdrLen], prefix) || !bytes.Equal(dec[hdrLen:], plain) {
+			t.Fatalf("cap=%d OpenSuffixNonce mismatch: %v", capBytes, err)
+		}
+	}
+}
+
+type failingReader struct {
+	fail  atomic.Bool
+	short atomic.Bool
+}
+
+func (f *failingReader) Read(p []byte) (int, error) {
+	if f.fail.Load() {
+		return 0, io.ErrUnexpectedEOF
+	}
+	if f.short.Load() && len(p) > 4 {
+		n, _ := rand.Read(p[:4])
+		return n, io.EOF
+	}
+	return rand.Read(p)
+}
+
+func TestEpochBoundaryRotationEntropyFaultsAndConcurrency(t *testing.T) {
+	key := bytes.Repeat([]byte{0x91}, KeySize)
+
+	// Verify exact deterministic 16-byte epoch seed layout (n1[0:12] || fixed[0:4] || seq_le64)
+	// and initial openCache pre-warming from rotateSealEpoch.
+	detSeed := []byte{
+		0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+		0xf1, 0xf2, 0xf3, 0xf4,
+	}
+	cDet, err := newWithRand(key, bytes.NewReader(detSeed))
+	if err != nil {
+		t.Fatalf("newWithRand(16B deterministic seed) failed: %v", err)
+	}
+	var detNonce [NonceSize]byte
+	detAEAD, err := cDet.NextNonce(&detNonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(detNonce[0:12], detSeed[0:12]) {
+		t.Fatalf("NextNonce N1 = %x, want %x", detNonce[0:12], detSeed[0:12])
+	}
+	if !bytes.Equal(detNonce[12:16], detSeed[12:16]) {
+		t.Fatalf("NextNonce fixed = %x, want %x", detNonce[12:16], detSeed[12:16])
+	}
+	if binary.LittleEndian.Uint64(detNonce[16:24]) != 1 {
+		t.Fatalf("NextNonce seq = %d, want 1", binary.LittleEndian.Uint64(detNonce[16:24]))
+	}
+	detSlots := openSlotProbes([12]byte(detSeed[0:12]))
+	if cached := cDet.openCache[detSlots[0]].Load(); cached == nil || cached.aead != detAEAD {
+		t.Fatal("rotateSealEpoch did not pre-warm openCache with epoch AEAD")
+	}
+
+	fr := &failingReader{}
+	fr.fail.Store(true)
+
+	// Initial CSPRNG failure and short-read failure during New surface cleanly.
+	if _, err := newWithRand(key, fr); err == nil {
+		t.Fatal("newWithRand succeeded despite failing entropy source")
+	}
+	fr.fail.Store(false)
+	fr.short.Store(true)
+	if _, err := newWithRand(key, fr); err == nil {
+		t.Fatal("newWithRand succeeded despite short entropy read")
+	}
+	fr.short.Store(false)
+
+	c, err := newWithRand(key, fr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep0 := c.sealCur.Load()
+
+	// Exact boundary: seq == (1<<32)-1 -> next call is seq == 1<<32, which MUST
+	// succeed in ep0 WITHOUT touching randReader even if entropy is currently down!
+	ep0.seq.Store((1 << 32) - 1)
+	fr.fail.Store(true)
+	var ns [NonceSize]byte
+	if _, err := c.NextNonce(&ns); err != nil {
+		t.Fatalf("NextNonce at exact seq == 2^32 failed: %v", err)
+	}
+	if gotSeq := binary.LittleEndian.Uint64(ns[16:24]); gotSeq != 1<<32 {
+		t.Fatalf("seq at 2^32 boundary = %d, want %d", gotSeq, uint64(1<<32))
+	}
+	if [12]byte(ns[0:12]) != ep0.n1 {
+		t.Fatal("seq == 2^32 rotated prematurely")
+	}
+
+	// Next call (seq == 2^32 + 1) MUST rotate and surface the entropy error.
+	if _, err := c.NextNonce(&ns); err == nil {
+		t.Fatal("NextNonce succeeded past 2^32 despite failing entropy source")
+	}
+	if _, err := c.SealAppendNonce(nil, []byte("x"), nil, &ns); err == nil {
+		t.Fatal("SealAppendNonce succeeded past 2^32 despite failing entropy source")
+	}
+
+	// Restore entropy: rotation succeeds and resets seq to 1 under a new epoch.
+	fr.fail.Store(false)
+	if _, err := c.NextNonce(&ns); err != nil {
+		t.Fatalf("NextNonce recovery failed: %v", err)
+	}
+	ep1 := c.sealCur.Load()
+	if ep1 == ep0 {
+		t.Fatal("epoch did not rotate after 2^32")
+	}
+	if gotSeq := binary.LittleEndian.Uint64(ns[16:24]); gotSeq != 1 {
+		t.Fatalf("first seq of new epoch = %d, want 1", gotSeq)
+	}
+
+	// Deterministic coalescing check: a loser caller arriving at rotateSealEpoch
+	// with stale ep0 after ep1 is installed must no-op without touching randReader.
+	fr.fail.Store(true)
+	if err := c.rotateSealEpoch(ep0); err != nil {
+		t.Fatalf("rotateSealEpoch(stale ep0) failed: %v", err)
+	}
+	if c.sealCur.Load() != ep1 {
+		t.Fatal("rotateSealEpoch(stale ep0) replaced active epoch ep1")
+	}
+	fr.fail.Store(false)
+
+	// Race 16 goroutines across another 2^32 rollover boundary.
+	ep1.seq.Store((1 << 32) - 8)
+	const workers = 16
+	const perWorker = 64
+	type sealedItem struct {
+		aad  [8]byte
+		data []byte
+	}
+	results := make([][]sealedItem, workers)
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(wid int) {
+			defer wg.Done()
+			var scratch [NonceSize]byte
+			items := make([]sealedItem, perWorker)
+			for i := 0; i < perWorker; i++ {
+				binary.LittleEndian.PutUint64(items[i].aad[:], uint64(wid*1000+i))
+				out, serr := c.SealAppendNonce(nil, items[i].aad[:], items[i].aad[:], &scratch)
+				if serr != nil {
+					errCh <- serr
+					return
+				}
+				items[i].data = out
+			}
+			results[wid] = items
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for gerr := range errCh {
+		t.Fatal(gerr)
+	}
+
+	if c.sealCur.Load() == ep1 {
+		t.Fatal("concurrent sealers across 2^32 boundary did not rotate epoch")
+	}
+
+	seenNonces := make(map[[NonceSize]byte]struct{}, workers*perWorker)
+	prefixes := make(map[[12]byte]int)
+	for w := 0; w < workers; w++ {
+		for _, it := range results[w] {
+			n := [NonceSize]byte(it.data[len(it.data)-NonceSize:])
+			if _, dup := seenNonces[n]; dup {
+				t.Fatalf("duplicate nonce minted: %x", n)
+			}
+			seenNonces[n] = struct{}{}
+			prefixes[[12]byte(n[:12])]++
+
+			plain, oerr := c.OpenSuffixNonce(nil, it.data, it.aad[:])
+			if oerr != nil || !bytes.Equal(plain, it.aad[:]) {
+				t.Fatalf("OpenSuffixNonce across rollover failed: (%x, %v)", plain, oerr)
+			}
+		}
+	}
+	if len(prefixes) < 2 {
+		t.Fatalf("expected >= 2 distinct N1 prefixes across rollover, got %d", len(prefixes))
+	}
+}
+
+// TestOpenCacheFourProbeBranchesAndConcurrency deterministically exercises every
+// branch of openSlotProbes, cacheGCM, and gcmForPrefix (empty probe 0..3 fills,
+// hits across probes 0..3, and full-probe parity eviction across indices 0..3),
+// plus 512-stream concurrent -race access.
+func TestOpenCacheFourProbeBranchesAndConcurrency(t *testing.T) {
+	key := bytes.Repeat([]byte{0x3c}, KeySize)
+	c, err := New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range c.openCache {
+		c.openCache[i].Store(nil)
+	}
+
+	const targetS0 = uint32(7)
+	var probePrefixes [4][12]byte
+	var evictPrefixes [4][12]byte
+	var gotProbe [4]bool
+	var gotEvict [4]bool
+
+	for cand := uint64(1); ; cand++ {
+		var p [12]byte
+		binary.LittleEndian.PutUint64(p[0:8], cand)
+		slots := openSlotProbes(p)
+		for a := 0; a < 4; a++ {
+			for b := a + 1; b < 4; b++ {
+				if slots[a] == slots[b] {
+					t.Fatalf("duplicate probe slots in %v", slots)
+				}
+			}
+		}
+		if slots[0] != targetS0 {
+			continue
+		}
+		allDone := true
+		for k := 0; k < 4; k++ {
+			if !gotProbe[k] {
+				probePrefixes[k] = p
+				gotProbe[k] = true
+				break
+			}
+			if int(p[0]&3) == k && !gotEvict[k] {
+				evictPrefixes[k] = p
+				gotEvict[k] = true
+				break
+			}
+		}
+		for k := 0; k < 4; k++ {
+			if !gotProbe[k] || !gotEvict[k] {
+				allDone = false
+			}
+		}
+		if allDone {
+			break
+		}
+	}
+
+	// 1. Exercise probe 0..3 empty-slot placement and probe 0..3 hits.
+	for k := 0; k < 4; k++ {
+		for i := range c.openCache {
+			c.openCache[i].Store(nil)
+		}
+		p := probePrefixes[k]
+		slots := openSlotProbes(p)
+		dummy := c.newGCM([12]byte{0xee})
+		for pre := 0; pre < k; pre++ {
+			c.openCache[slots[pre]].Store(&cachedGCM{n1: [12]byte{0xee, byte(pre)}, aead: dummy})
+		}
+		aead := c.gcmForPrefix(p)
+		if got := c.openCache[slots[k]].Load(); got == nil || got.n1 != p {
+			t.Fatalf("probe %d did not land in slots[%d]", k, k)
+		}
+		for rem := k + 1; rem < 4; rem++ {
+			if c.openCache[slots[rem]].Load() != nil {
+				t.Fatalf("probe %d unexpectedly populated later empty slot slots[%d]", k, rem)
+			}
+		}
+		if c.gcmForPrefix(p) != aead {
+			t.Fatalf("probe %d cache hit did not return cached AEAD", k)
+		}
+	}
+
+	// 2. Exercise full-probe eviction across all 4 low-bit choices (p[0] & 3 == 0..3).
+	for k := 0; k < 4; k++ {
+		p := evictPrefixes[k]
+		slots := openSlotProbes(p)
+		dummy := c.newGCM([12]byte{0xdd})
+		for i := 0; i < 4; i++ {
+			c.openCache[slots[i]].Store(&cachedGCM{n1: [12]byte{0xdd, byte(i)}, aead: dummy})
+		}
+		_ = c.gcmForPrefix(p)
+		if got := c.openCache[slots[k]].Load(); got == nil || got.n1 != p {
+			t.Fatalf("eviction choice %d did not replace slots[%d]", k, k)
+		}
+		for other := 0; other < 4; other++ {
+			if other != k && c.openCache[slots[other]].Load().n1 == p {
+				t.Fatalf("eviction choice %d unexpectedly modified slots[%d]", k, other)
+			}
+		}
+	}
+
+	// 3. Sequential prefix spread + 512-stream concurrent -race hammer (> 256 slots).
+	slots := make(map[uint32]struct{})
+	const totalStreams = 512
+	sealedByStream := make([][]byte, totalStreams)
+	nonces := make([][NonceSize]byte, totalStreams)
+	for i := 0; i < totalStreams; i++ {
+		binary.LittleEndian.PutUint64(nonces[i][0:8], uint64(i+1))
+		binary.LittleEndian.PutUint32(nonces[i][8:12], uint32(i*7))
+		binary.LittleEndian.PutUint64(nonces[i][16:24], 1)
+		if i < 16 {
+			s := openSlotProbes([12]byte(nonces[i][:12]))
+			slots[s[0]] = struct{}{}
+		}
+		plain := []byte{byte(i), byte(i ^ 0xaa), byte(i + 3)}
+		sealedByStream[i] = c.SealWithNonce(nil, nonces[i][:], plain, plain)
+	}
+	if len(slots) < 12 {
+		t.Fatalf("poor openSlotProbes distribution on sequential prefixes: %d/16 distinct primary slots", len(slots))
+	}
+	// Verify all three 32-bit words (n1[0:4], n1[4:8], n1[8:12]) independently disperse
+	// across both primary slot s0 and odd stride step.
+	for wordOff := 0; wordOff < 12; wordOff += 4 {
+		s0Set := make(map[uint32]struct{})
+		stepSet := make(map[uint32]struct{})
+		for v := uint32(1); v <= 32; v++ {
+			var p [12]byte
+			binary.LittleEndian.PutUint32(p[wordOff:wordOff+4], v)
+			pr := openSlotProbes(p)
+			s0Set[pr[0]] = struct{}{}
+			stepSet[(pr[1]-pr[0])&(openCacheSlots-1)] = struct{}{}
+		}
+		if len(s0Set) < 20 || len(stepSet) < 16 {
+			t.Fatalf("wordOff=%d poor avalanche: s0=%d/32, step=%d/32", wordOff, len(s0Set), len(stepSet))
+		}
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(gid int) {
+			defer wg.Done()
+			var dst [64]byte
+			for iter := 0; iter < 256; iter++ {
+				idx := (gid*17 + iter) % totalStreams
+				want := []byte{byte(idx), byte(idx ^ 0xaa), byte(idx + 3)}
+				got, oerr := c.Open(dst[:0], nonces[idx][:], sealedByStream[idx], want)
+				if oerr != nil || !bytes.Equal(got, want) {
+					errCh <- errors.New("concurrent multi-prefix Open mismatch")
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for gerr := range errCh {
+		t.Fatal(gerr)
+	}
+}
+
+func FuzzXAESDifferentialAndUntrustedOpen(f *testing.F) {
+	f.Add(bytes.Repeat([]byte{0x01}, KeySize), []byte("ABCDEFGHIJKLMNOPQRSTUVWX"), []byte("XAES-256-GCM"), []byte{}, []byte{})
+	f.Add(bytes.Repeat([]byte{0x03}, KeySize), []byte("ABCDEFGHIJKLMNOPQRSTUVWX"), []byte("XAES-256-GCM"), []byte("c2sp.org/XAES-256-GCM"), []byte{1, 2, 3})
+
+	f.Fuzz(func(t *testing.T, rawKey, rawNonce, plain, aad, untrusted []byte) {
+		var key [KeySize]byte
+		copy(key[:], rawKey)
+		var nonce [NonceSize]byte
+		copy(nonce[:], rawNonce)
+
+		c, err := New(key[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		wantCT := refXAES256GCMSeal(t, key[:], nonce[:], plain, aad)
+		gotCT := c.SealWithNonce(nil, nonce[:], plain, aad)
+		if !bytes.Equal(gotCT, wantCT) {
+			t.Fatalf("SealWithNonce != reference oracle:\ngot:  %x\nwant: %x", gotCT, wantCT)
+		}
+
+		gotPlain, err := c.Open(nil, nonce[:], gotCT, aad)
+		if err != nil || !bytes.Equal(gotPlain, plain) {
+			t.Fatalf("Open round-trip failed: (%x, %v), want %x", gotPlain, err, plain)
+		}
+
+		tamperedCT := bytes.Clone(gotCT)
+		tamperedCT[len(tamperedCT)-1] ^= 0x01
+		if _, err := c.Open(nil, nonce[:], tamperedCT, aad); !errors.Is(err, ErrOpen) {
+			t.Fatalf("tampered tag accepted: %v", err)
+		}
+		tamperedNonce := nonce
+		tamperedNonce[0] ^= 0x80
+		if _, err := c.Open(nil, tamperedNonce[:], gotCT, aad); !errors.Is(err, ErrOpen) {
+			t.Fatalf("tampered N1 accepted: %v", err)
+		}
+		tamperedNonce = nonce
+		tamperedNonce[23] ^= 0x01
+		if _, err := c.Open(nil, tamperedNonce[:], gotCT, aad); !errors.Is(err, ErrOpen) {
+			t.Fatalf("tampered N2 accepted: %v", err)
+		}
+		if _, err := c.Open(nil, nonce[:], gotCT, append(bytes.Clone(aad), 0x00)); !errors.Is(err, ErrOpen) {
+			t.Fatalf("extended AAD accepted: %v", err)
+		}
+
+		var ns [NonceSize]byte
+		appended, err := c.SealAppendNonce(nil, plain, aad, &ns)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotApp, err := c.OpenSuffixNonce(nil, appended, aad)
+		if err != nil || !bytes.Equal(gotApp, plain) {
+			t.Fatalf("OpenSuffixNonce round-trip failed: (%x, %v)", gotApp, err)
+		}
+
+		_, _ = c.Open(nil, nonce[:], untrusted, aad)
+		_, _ = c.OpenSuffixNonce(nil, untrusted, aad)
+	})
+}

@@ -1,0 +1,8 @@
+.gomutant/*.campaign
+.gomutant/*.lock
+benchmarks/.profiles/
+benchmarks/.pew-lock
+benchmarks/.pew-*.tmp
+*.test
+*.out
+notes.md

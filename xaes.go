@@ -1,0 +1,317 @@
+// Package xaes implements C2SP XAES-256-GCM (https://c2sp.org/XAES-256-GCM)
+// extended-nonce authenticated encryption, paired with an amortized CSPRNG
+// nonce-epoch sealer and a 256-slot 4-probe lock-free subkey cache for
+// concurrent multi-stream and multi-file readers.
+//
+// When built with GOEXPERIMENT=simd on amd64, xaes accelerates subkey
+// derivation and AES-256-GCM bulk encryption/decryption with runtime-dispatched
+// 512-bit AVX-512 (VAES + VPCLMULQDQ) and 256-bit AVX2 (VAES + VPCLMULQDQ, e.g.
+// Intel Lunar Lake / Arrow Lake / Alder Lake) vector kernels, falling back
+// seamlessly to Go's standard library crypto/aes + crypto/cipher kernel when
+// built without GOEXPERIMENT=simd or on CPUs without VAES/VPCLMULQDQ.
+//
+// Layering boundary: this package provides the cryptographic primitive and
+// subkey/nonce lifecycle (Layer 1). Storage wire envelopes, domain-separated
+// additional authenticated data (AAD), and key-commitment headers (Layer 2)
+// remain owned by each consumer.
+package xaes
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"sync/atomic"
+)
+
+const (
+	// KeySize is the required byte length of an XAES-256-GCM master key (256 bits).
+	KeySize = 32
+
+	// NonceSize is the byte length of an XAES-256-GCM nonce (192 bits:
+	// 96-bit subkey derivation prefix N1 || 96-bit AES-GCM nonce N2).
+	NonceSize = 24
+
+	// TagSize is the byte length of the AES-GCM authentication tag (128 bits).
+	TagSize = 16
+
+	// Overhead is the combined byte length of TagSize + NonceSize (40 bytes)
+	// for wire formats that store ciphertext || tag[16] || nonce[24].
+	Overhead = TagSize + NonceSize
+
+	openCacheSlots = 256
+)
+
+var (
+	// ErrInvalidKeySize reports a master key whose length is not KeySize (32 bytes).
+	ErrInvalidKeySize = errors.New("xaes: invalid key size")
+
+	// ErrInvalidNonceSize reports a nonce whose length is not NonceSize (24 bytes).
+	ErrInvalidNonceSize = errors.New("xaes: invalid nonce size")
+
+	// ErrOpen reports ciphertext authentication failure or truncated trailer input.
+	ErrOpen = errors.New("xaes: message authentication failed")
+)
+
+type cachedGCM struct {
+	n1   [12]byte
+	aead cipher.AEAD
+}
+
+type sealEpoch struct {
+	n1    [12]byte
+	fixed [4]byte
+	aead  cipher.AEAD
+	seq   atomic.Uint64
+}
+
+// Cipher is a concurrent-safe XAES-256-GCM instance keyed by one 256-bit
+// master key. All mutable subkey-cache and nonce-epoch state is scoped to the
+// Cipher value (zero mutable package-level globals).
+type Cipher struct {
+	cipherBackend
+	randReader io.Reader
+
+	sealMu    sync.Mutex
+	sealCur   atomic.Pointer[sealEpoch]
+	openCache [openCacheSlots]atomic.Pointer[cachedGCM]
+}
+
+// New constructs an XAES-256-GCM Cipher from a 32-byte master key, deriving
+// the CMAC subkey K1 in constant time and initializing the first CSPRNG seal
+// epoch. The caller's key slice is never mutated or retained; the temporary
+// master-key buffer is zeroed after key schedule expansion.
+func New(key []byte) (*Cipher, error) {
+	return newWithRand(key, rand.Reader)
+}
+
+func newWithRand(key []byte, rr io.Reader) (*Cipher, error) {
+	if len(key) != KeySize {
+		return nil, fmt.Errorf("%w: got %d bytes, want %d", ErrInvalidKeySize, len(key), KeySize)
+	}
+	var keyCopy [KeySize]byte
+	copy(keyCopy[:], key)
+	defer clear(keyCopy[:])
+
+	c := &Cipher{randReader: rr}
+	c.initBackend(&keyCopy)
+	if err := c.rotateSealEpoch(nil); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func doubleBlockGF128(l [16]byte) [16]byte {
+	var k1 [16]byte
+	var carry byte
+	for i := 15; i >= 0; i-- {
+		b := l[i]
+		k1[i] = (b << 1) | carry
+		carry = b >> 7
+	}
+	k1[15] ^= carry * 0x87
+	return k1
+}
+
+func deriveK1FromBlock(block cipher.Block) [16]byte {
+	var l [16]byte
+	block.Encrypt(l[:], l[:])
+	return doubleBlockGF128(l)
+}
+
+func deriveSubkeyScalar(block cipher.Block, k1 [16]byte, n1 [12]byte) [KeySize]byte {
+	var m1, m2 [16]byte
+	m1[1] = 0x01
+	m1[2] = 'X'
+	copy(m1[4:16], n1[:])
+	m2[1] = 0x02
+	m2[2] = 'X'
+	copy(m2[4:16], n1[:])
+	for i := 0; i < 16; i++ {
+		m1[i] ^= k1[i]
+		m2[i] ^= k1[i]
+	}
+	var kx [KeySize]byte
+	block.Encrypt(kx[:], m1[:])
+	block.Encrypt(kx[16:], m2[:])
+	return kx
+}
+
+type stdlibAEAD struct {
+	cipher.AEAD
+}
+
+func (s *stdlibAEAD) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
+	out, err := s.AEAD.Open(dst, nonce, ciphertext, additionalData)
+	if err != nil {
+		return nil, ErrOpen
+	}
+	return out, nil
+}
+
+// newStdlibGCM expands a 256-bit subkey into a standard-library AES-256-GCM
+// instance and wipes kx. Because kx has static type *[32]byte, aes.NewCipher
+// cannot fail with KeySizeError; cipher.NewGCM only fails if GODEBUG=fips140=only
+// forbids caller-supplied nonces, in which case nil dereference at first use
+// surfaces immediately without dead error branches.
+func newStdlibGCM(kx *[KeySize]byte) cipher.AEAD {
+	sub, _ := aes.NewCipher(kx[:])
+	clear(kx[:])
+	gcm, _ := cipher.NewGCM(sub)
+	return &stdlibAEAD{AEAD: gcm}
+}
+
+func openSlotProbes(n1 [12]byte) [4]uint32 {
+	w0 := binary.LittleEndian.Uint32(n1[0:4])
+	w1 := binary.LittleEndian.Uint32(n1[4:8])
+	w2 := binary.LittleEndian.Uint32(n1[8:12])
+	h := w0 ^ (w1 * 0x9e3779b1) ^ (w2 * 0x85ebca6b)
+	h ^= h >> 16
+	h *= 0x7feb352d
+	h ^= h >> 15
+	s0 := h & (openCacheSlots - 1)
+	// Odd step is coprime to power-of-two openCacheSlots, guaranteeing 4 distinct slots.
+	step := ((h >> 8) | 1) & (openCacheSlots - 1)
+	s1 := (s0 + step) & (openCacheSlots - 1)
+	s2 := (s1 + step) & (openCacheSlots - 1)
+	s3 := (s2 + step) & (openCacheSlots - 1)
+	return [4]uint32{s0, s1, s2, s3}
+}
+
+func (c *Cipher) cacheGCM(prefix [12]byte, aead cipher.AEAD) {
+	slots := openSlotProbes(prefix)
+	entry := &cachedGCM{n1: prefix, aead: aead}
+	for _, s := range slots {
+		if c.openCache[s].Load() == nil {
+			c.openCache[s].Store(entry)
+			return
+		}
+	}
+	c.openCache[slots[prefix[0]&3]].Store(entry)
+}
+
+func (c *Cipher) rotateSealEpoch(prev *sealEpoch) error {
+	c.sealMu.Lock()
+	defer c.sealMu.Unlock()
+	if cur := c.sealCur.Load(); cur != prev {
+		return nil
+	}
+	var rnd [16]byte
+	if _, err := io.ReadFull(c.randReader, rnd[:]); err != nil {
+		return fmt.Errorf("xaes: generate nonce epoch: %w", err)
+	}
+	ep := &sealEpoch{}
+	copy(ep.n1[:], rnd[0:12])
+	copy(ep.fixed[:], rnd[12:16])
+	ep.aead = c.newGCM(ep.n1)
+	c.sealCur.Store(ep)
+	c.cacheGCM(ep.n1, ep.aead)
+	return nil
+}
+
+// NextNonce mints a fresh, collision-free 192-bit XAES-256-GCM nonce into *dst
+// (96-bit CSPRNG subkey prefix N1 || 32-bit CSPRNG fixed IV prefix || 64-bit
+// strictly increasing per-epoch counter in [1, 2^32], rotating (N1, fixed)
+// automatically after 2^32 invocations) and returns the pre-expanded AES-GCM
+// instance for N1 so callers with custom wire layouts can invoke
+// aead.Seal(dst, nonce[12:24], plaintext, aad) with zero allocations.
+func (c *Cipher) NextNonce(dst *[NonceSize]byte) (cipher.AEAD, error) {
+	for {
+		ep := c.sealCur.Load()
+		seq := ep.seq.Add(1)
+		if seq <= 1<<32 {
+			copy(dst[0:12], ep.n1[:])
+			copy(dst[12:16], ep.fixed[:])
+			binary.LittleEndian.PutUint64(dst[16:24], seq)
+			return ep.aead, nil
+		}
+		if err := c.rotateSealEpoch(ep); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (c *Cipher) gcmForPrefix(prefix [12]byte) cipher.AEAD {
+	slots := openSlotProbes(prefix)
+	for _, s := range slots {
+		if cur := c.openCache[s].Load(); cur != nil && cur.n1 == prefix {
+			return cur.aead
+		}
+	}
+	aead := c.newGCM(prefix)
+	c.cacheGCM(prefix, aead)
+	return aead
+}
+
+// SealWithNonce encrypts and authenticates plaintext with an explicit 24-byte
+// nonce per C2SP XAES-256-GCM, appending ciphertext || tag[16] to dst and
+// returning the updated slice. Like cipher.AEAD.Seal, SealWithNonce panics if
+// len(nonce) != NonceSize. To reuse plaintext's storage for the encrypted
+// output, pass plaintext[:0] as dst; otherwise dst's remaining capacity must
+// not overlap plaintext.
+func (c *Cipher) SealWithNonce(dst, nonce, plaintext, additionalData []byte) []byte {
+	if len(nonce) != NonceSize {
+		panic("xaes: incorrect nonce length given to SealWithNonce")
+	}
+	gcm := c.gcmForPrefix([12]byte(nonce))
+	return gcm.Seal(dst, nonce[12:24], plaintext, additionalData)
+}
+
+// Open authenticates and decrypts ciphertext (carrying a trailing 16-byte GCM
+// tag) using the 24-byte XAES-256-GCM nonce and additionalData, appending the
+// plaintext to dst. It returns ErrInvalidNonceSize if len(nonce) != NonceSize
+// and ErrOpen if authentication fails.
+func (c *Cipher) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
+	if len(nonce) != NonceSize {
+		return nil, ErrInvalidNonceSize
+	}
+	gcm := c.gcmForPrefix([12]byte(nonce))
+	out, err := gcm.Open(dst, nonce[12:24], ciphertext, additionalData)
+	if err != nil {
+		return nil, ErrOpen
+	}
+	return out, nil
+}
+
+// SealAppendNonce mints a fresh 24-byte nonce via NextNonce, seals plaintext
+// with additionalData, and appends ciphertext[len(plaintext)] || tag[16] ||
+// nonce[24] onto dst. Passing a caller-owned nonceScratch avoids escaping a
+// 24-byte nonce buffer across the cipher.AEAD interface call; passing nil is
+// valid and allocates temporary scratch if needed. When cap(dst)-len(dst) >=
+// len(plaintext)+Overhead and plaintext aliases dst[len(dst):], encryption
+// executes in place with zero allocations.
+func (c *Cipher) SealAppendNonce(dst, plaintext, additionalData []byte, nonceScratch *[NonceSize]byte) ([]byte, error) {
+	ns := nonceScratch
+	if ns == nil {
+		ns = new([NonceSize]byte)
+	}
+	gcm, err := c.NextNonce(ns)
+	if err != nil {
+		return nil, err
+	}
+	need := len(dst) + len(plaintext) + Overhead
+	if cap(dst) < need {
+		grown := make([]byte, len(dst), need)
+		copy(grown, dst)
+		dst = grown
+	}
+	out := gcm.Seal(dst, ns[12:24], plaintext, additionalData)
+	out = append(out, ns[:]...)
+	return out, nil
+}
+
+// OpenSuffixNonce authenticates and decrypts sealed (formatted as
+// ciphertext || tag[16] || nonce[24]) with additionalData and appends the
+// plaintext onto dst. Passing dst = sealed[:0] decrypts in place with zero
+// allocations. Returns ErrOpen on truncated input or authentication failure.
+func (c *Cipher) OpenSuffixNonce(dst, sealed, additionalData []byte) ([]byte, error) {
+	if len(sealed) < Overhead {
+		return nil, ErrOpen
+	}
+	ctEnd := len(sealed) - NonceSize
+	return c.Open(dst, sealed[ctEnd:], sealed[:ctEnd], additionalData)
+}
