@@ -4,10 +4,18 @@ package xaes
 
 import (
 	"bytes"
+	"crypto/aes"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"simd/archsimd"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -336,11 +344,72 @@ func TestSIMDTiersDifferentialBoundaryMatrix(t *testing.T) {
 				expectPanic("Open AAD overlap tampered tag", func() {
 					_, _ = aead.Open(overlapBuf[:0], ns[12:24], validCT, overlapBuf[8:24])
 				})
+
+				// 5. Pre-sized non-zero dst prefix (in-place frame layout) + 0-alloc hot path on this tier.
+				const hdrLen = 19
+				hdr := bytes.Repeat([]byte{0xab}, hdrLen)
+				for _, framePLen := range []int{0, 15, 16, 48, 64, 127, 128, 129, 256, 513} {
+					frameCap := hdrLen + framePLen + Overhead
+					frame := make([]byte, hdrLen+framePLen, frameCap)
+					copy(frame[:hdrLen], hdr)
+					copy(frame[hdrLen:], maxPlain[:framePLen])
+					aad := maxAAD[:36]
+
+					var frameNS [NonceSize]byte
+					frameAEAD, ferr := c.NextNonce(&frameNS)
+					if ferr != nil {
+						t.Fatal(ferr)
+					}
+					sealedFrame := frameAEAD.Seal(frame[:hdrLen], frameNS[12:24], frame[hdrLen:hdrLen+framePLen], aad)
+					wantFrameCT := cStd.SealWithNonce(nil, frameNS[:], maxPlain[:framePLen], aad)
+					if !bytes.Equal(sealedFrame[:hdrLen], hdr) || !bytes.Equal(sealedFrame[hdrLen:], wantFrameCT) {
+						t.Fatalf("framePLen=%d prefixed in-place Seal mismatch", framePLen)
+					}
+
+					// Tampered prefixed in-place Open must preserve frame[:hdrLen] and zero frame[hdrLen:hdrLen+framePLen].
+					tamperedFrame := bytes.Clone(sealedFrame)
+					tamperedFrame[len(tamperedFrame)-1] ^= 0x01
+					if _, ferr = frameAEAD.Open(tamperedFrame[:hdrLen], frameNS[12:24], tamperedFrame[hdrLen:], aad); !errors.Is(ferr, ErrOpen) {
+						t.Fatalf("framePLen=%d tampered prefixed Open accepted: %v", framePLen, ferr)
+					}
+					if !bytes.Equal(tamperedFrame[:hdrLen], hdr) {
+						t.Fatalf("framePLen=%d tampered prefixed Open clobbered header", framePLen)
+					}
+					for z := 0; z < framePLen; z++ {
+						if tamperedFrame[hdrLen+z] != 0 {
+							t.Fatalf("framePLen=%d tampered prefixed Open left non-zero byte at %d", framePLen, z)
+						}
+					}
+
+					openedFrame, ferr := frameAEAD.Open(sealedFrame[:hdrLen], frameNS[12:24], sealedFrame[hdrLen:], aad)
+					if ferr != nil || !bytes.Equal(openedFrame[:hdrLen], hdr) || !bytes.Equal(openedFrame[hdrLen:], maxPlain[:framePLen]) {
+						t.Fatalf("framePLen=%d prefixed in-place Open failed: %v", framePLen, ferr)
+					}
+				}
+
+				for _, allocPLen := range []int{64, 512} {
+					allocBuf := make([]byte, hdrLen+allocPLen, hdrLen+allocPLen+Overhead)
+					var scratch [NonceSize]byte
+					allocs := testing.AllocsPerRun(50, func() {
+						copy(allocBuf[:hdrLen], hdr)
+						copy(allocBuf[hdrLen:hdrLen+allocPLen], maxPlain[:allocPLen])
+						s, serr := c.SealAppendNonce(allocBuf[:hdrLen], allocBuf[hdrLen:hdrLen+allocPLen], maxAAD[:36], &scratch)
+						if serr != nil {
+							t.Fatal(serr)
+						}
+						if _, oerr := c.OpenSuffixNonce(s[:hdrLen], s[hdrLen:], maxAAD[:36]); oerr != nil {
+							t.Fatal(oerr)
+						}
+					})
+					if allocs != 0 {
+						t.Fatalf("tier %s (pLen=%d) allocated %v allocs/op on hot path, want 0", tierCase.name, allocPLen, allocs)
+					}
+				}
 			}
 		})
 	}
 
-	// 5. Cross-tier (sealTier x openTier) round-trip across SealAppendNonce / OpenSuffixNonce.
+	// 6. Cross-tier (sealTier x openTier) round-trip across SealAppendNonce / OpenSuffixNonce.
 	for _, sTier := range tiers {
 		for _, oTier := range tiers {
 			cs := newCipherTierForTest(t, keys[1], sTier.tier)
@@ -361,9 +430,99 @@ func TestSIMDTiersDifferentialBoundaryMatrix(t *testing.T) {
 	}
 }
 
+// TestSIMD32BitCounterWrapAndEmptyGHASH directly pins NIST SP 800-38D inc_32
+// 32-bit modular counter wraparound (0xfffffffe -> 0xffffffff -> 0x00000000 ->
+// 0x00000001 without carrying into nonce[8:12]) across encrypt4Blocks256,
+// ctrTail256, and (on AVX-512 hosts) makeCtrVec512, plus empty-input GHASH
+// state preservation.
+func TestSIMD32BitCounterWrapAndEmptyGHASH(t *testing.T) {
+	if detectSIMDTier() < tierAVX2 {
+		t.Skip("CPU lacks AVX2+VAES+VPCLMULQDQ")
+	}
+	defer archsimd.ClearAVXUpperBits()
+
+	var kx [KeySize]byte
+	for i := range kx {
+		kx[i] = byte(0x33 + i*5)
+	}
+	block, err := aes.NewCipher(kx[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := [gcmNonceSize]byte{0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, 0xff, 0xff, 0xff, 0xff}
+
+	g256 := newVAESGCM256(&kx)
+	wantY := [4]uint64{0x0123456789abcdef, 0xfedcba9876543210, 0, 0}
+	gotY := wantY
+	ghashBlocks256(g256, &gotY, nil)
+	if gotY != wantY {
+		t.Fatalf("ghashBlocks256(nil) mutated state: got %x, want %x", gotY, wantY)
+	}
+
+	// Verify 8 consecutive counter blocks starting at 0xfffffffd wrap strictly in
+	// bytes 12..15 (inc_32) while leaving nonce[8:12] == 0xffffffff intact.
+	const startCtr = uint32(0xfffffffd)
+	var wantKS [128]byte
+	for i := uint32(0); i < 8; i++ {
+		var cb [16]byte
+		copy(cb[0:12], nonce[:])
+		binary.BigEndian.PutUint32(cb[12:16], startCtr+i)
+		block.Encrypt(wantKS[i*16:(i+1)*16], cb[:])
+	}
+
+	b0, b1, b2, b3 := encrypt4Blocks256(g256, &nonce, startCtr)
+	var gotKS [128]byte
+	b0.Store(gotKS[0:32])
+	b1.Store(gotKS[32:64])
+	b2.Store(gotKS[64:96])
+	b3.Store(gotKS[96:128])
+	if gotKS != wantKS {
+		t.Fatalf("encrypt4Blocks256 inc_32 wrap mismatch:\ngot:  %x\nwant: %x", gotKS, wantKS)
+	}
+
+	var src [91]byte
+	for i := range src {
+		src[i] = byte(i*13 + 7)
+	}
+	var gotTail [91]byte
+	ctrTail256(&g256.rk256, gotTail[:], src[:], &nonce, startCtr)
+	for i := range src {
+		if want := src[i] ^ wantKS[i]; gotTail[i] != want {
+			t.Fatalf("ctrTail256 inc_32 wrap byte %d = %#02x, want %#02x", i, gotTail[i], want)
+		}
+	}
+
+	if detectSIMDTier() >= tierAVX512 {
+		verifyCtrWrap512(t, &kx, &nonce, startCtr, wantY)
+	}
+}
+
+//go:noinline
+func verifyCtrWrap512(t *testing.T, kx *[KeySize]byte, nonce *[gcmNonceSize]byte, startCtr uint32, wantY [4]uint64) {
+	t.Helper()
+	g512 := newVAESGCM512(kx)
+	gotY512 := wantY
+	ghashBlocks512(g512, &gotY512, nil)
+	if gotY512 != wantY {
+		t.Fatalf("ghashBlocks512(nil) mutated state: got %x, want %x", gotY512, wantY)
+	}
+	cVec := makeCtrVec512(nonce, startCtr)
+	var words [16]uint32
+	cVec.StoreArray(&words)
+	for lane := uint32(0); lane < 4; lane++ {
+		if words[lane*4+2] != 0xffffffff {
+			t.Fatalf("makeCtrVec512 lane %d corrupted nonce[8:12]: %#08x", lane, words[lane*4+2])
+		}
+		if words[lane*4+3] != startCtr+lane {
+			t.Fatalf("makeCtrVec512 lane %d counter = %#08x, want %#08x", lane, words[lane*4+3], startCtr+lane)
+		}
+	}
+}
+
 func BenchmarkKernelComparison(b *testing.B) {
 	key := bytes.Repeat([]byte{0x42}, KeySize)
 	aad := make([]byte, 36)
+	aad4K := make([]byte, 4<<10)
 	sizes := []struct {
 		name  string
 		bytes int
@@ -371,8 +530,11 @@ func BenchmarkKernelComparison(b *testing.B) {
 		{"0B", 0},
 		{"48B", 48},
 		{"64B", 64},
+		{"128B", 128},
+		{"256B", 256},
 		{"512B", 512},
 		{"4KiB", 4 << 10},
+		{"16KiB", 16 << 10},
 		{"64KiB", 64 << 10},
 		{"1MiB", 1 << 20},
 	}
@@ -390,6 +552,18 @@ func BenchmarkKernelComparison(b *testing.B) {
 				for i := uint64(1); b.Loop(); i++ {
 					binary.LittleEndian.PutUint64(nonce[0:8], i)
 					dst = c.SealWithNonce(dst[:0], nonce[:], plain, aad)
+				}
+			})
+
+			b.Run("ghash-aad/4KiB", func(b *testing.B) {
+				dst := make([]byte, 0, Overhead)
+				var ns [NonceSize]byte
+				b.SetBytes(int64(len(aad4K)))
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := c.SealAppendNonce(dst[:0], nil, aad4K, &ns); err != nil {
+						b.Fatal(err)
+					}
 				}
 			})
 
@@ -427,5 +601,225 @@ func BenchmarkKernelComparison(b *testing.B) {
 				})
 			}
 		})
+	}
+}
+
+func isEVEXOperandToken(tok string) bool {
+	if len(tok) < 2 {
+		return false
+	}
+	switch tok[0] {
+	case 'X', 'Y':
+		n, err := strconv.Atoi(tok[1:])
+		return err == nil && n >= 16 && n <= 31
+	case 'Z':
+		n, err := strconv.Atoi(tok[1:])
+		return err == nil && n >= 0 && n <= 31
+	case 'K':
+		n, err := strconv.Atoi(tok[1:])
+		return err == nil && n >= 0 && n <= 7
+	default:
+		return false
+	}
+}
+
+func isLegacySSEVectorMnemonic(mnem string) bool {
+	switch mnem {
+	case "MOVUPS", "MOVAPS", "MOVDQU", "MOVDQA", "MOVOU", "MOVOA",
+		"PXOR", "PAND", "PANDN", "POR", "PSHUFB", "PSHUFD",
+		"PADDB", "PADDW", "PADDD", "PADDQ", "PSLLDQ", "PSRLDQ",
+		"AESENC", "AESENCLAST", "AESDEC", "AESDECLAST", "AESIMC", "AESKEYGENASSIST",
+		"PCLMULQDQ":
+		return true
+	}
+	return strings.HasPrefix(mnem, "PUNPCK") ||
+		strings.HasPrefix(mnem, "PINSR") ||
+		strings.HasPrefix(mnem, "PEXTR")
+}
+
+func isAVX2VectorKernelSymbol(sym string) bool {
+	for _, needle := range []string{
+		".expandKey256VAES(",
+		".encryptBlock128(",
+		".deriveSubkey256VAES(",
+		".ghash8Blocks256(",
+		".ghashBlocks256(",
+		".encrypt4Blocks256(",
+		".computeJ0AndFinalize256(",
+		".ctrTail256(",
+		".(*vaesGCM256).sealAndHash256(",
+		".(*vaesGCM256).openAndHash256(",
+	} {
+		if strings.Contains(sym, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func auditAVX2Objdump(disasm string) []string {
+	requiredSymbols := []string{
+		"github.com/greatliontech/xaes.expandKey256VAES(SB)",
+		"github.com/greatliontech/xaes.encryptBlock128(SB)",
+		"github.com/greatliontech/xaes.deriveSubkey256VAES(SB)",
+		"github.com/greatliontech/xaes.newVAESGCM256(SB)",
+		"github.com/greatliontech/xaes.ghashBlocks256(SB)",
+		"github.com/greatliontech/xaes.ctrTail256(SB)",
+		"github.com/greatliontech/xaes.(*vaesGCM256).Seal(SB)",
+		"github.com/greatliontech/xaes.(*vaesGCM256).Open(SB)",
+		"github.com/greatliontech/xaes.(*vaesGCM256).seal256(SB)",
+		"github.com/greatliontech/xaes.(*vaesGCM256).open256(SB)",
+		"github.com/greatliontech/xaes.(*vaesGCM256).sealAndHash256(SB)",
+		"github.com/greatliontech/xaes.(*vaesGCM256).openAndHash256(SB)",
+		"github.com/greatliontech/xaes.(*vaesGCM512).Seal(SB)",
+		"github.com/greatliontech/xaes.(*vaesGCM512).Open(SB)",
+		"github.com/greatliontech/xaes.(*cipherBackend).initBackendTier(SB)",
+		"github.com/greatliontech/xaes.(*cipherBackend).newGCM(SB)",
+	}
+	requireVZeroUpper := map[string]bool{
+		"github.com/greatliontech/xaes.deriveSubkey256VAES(SB)":             false,
+		"github.com/greatliontech/xaes.(*vaesGCM256).Seal(SB)":              false,
+		"github.com/greatliontech/xaes.(*vaesGCM256).Open(SB)":              false,
+		"github.com/greatliontech/xaes.(*vaesGCM512).Seal(SB)":              false,
+		"github.com/greatliontech/xaes.(*vaesGCM512).Open(SB)":              false,
+		"github.com/greatliontech/xaes.(*cipherBackend).initBackendTier(SB)": false,
+		"github.com/greatliontech/xaes.(*cipherBackend).newGCM(SB)":          false,
+	}
+
+	insnCounts := make(map[string]int)
+	var violations []string
+	var curSym string
+
+	for _, rawLine := range strings.Split(disasm, "\n") {
+		if strings.HasPrefix(rawLine, "TEXT ") {
+			fields := strings.Fields(rawLine)
+			if len(fields) >= 2 {
+				curSym = fields[1]
+				insnCounts[curSym] = 0
+			}
+			continue
+		}
+		if curSym == "" {
+			continue
+		}
+		fields := strings.Fields(rawLine)
+		if len(fields) < 4 || !strings.HasPrefix(fields[1], "0x") {
+			continue
+		}
+		insnCounts[curSym]++
+		hexBytes := strings.ToLower(fields[2])
+		mnem := fields[3]
+		insnRest := strings.Join(fields[3:], " ")
+
+		if mnem == "VZEROUPPER" {
+			if _, ok := requireVZeroUpper[curSym]; ok {
+				requireVZeroUpper[curSym] = true
+			}
+		}
+		if strings.Contains(curSym, "512") || strings.Contains(curSym, "ZMM") {
+			continue
+		}
+
+		// Opcode 0x62 is invalid (BOUND) in 64-bit mode and exclusively encodes
+		// the 4-byte AVX-512 EVEX prefix on amd64.
+		evex := strings.HasPrefix(hexBytes, "62") ||
+			strings.HasPrefix(mnem, "VMOVDQU64") ||
+			strings.HasPrefix(mnem, "VMOVDQA64") ||
+			strings.HasPrefix(mnem, "VPTERNLOG")
+		if !evex {
+			for _, tok := range strings.FieldsFunc(insnRest, func(r rune) bool {
+				return !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '.' || r == '_')
+			}) {
+				if isEVEXOperandToken(tok) {
+					evex = true
+					break
+				}
+			}
+		}
+		if evex {
+			violations = append(violations, fmt.Sprintf("EVEX instruction in non-AVX512 symbol %s: %s (%s)", curSym, insnRest, hexBytes))
+		}
+
+		if isAVX2VectorKernelSymbol(curSym) && isLegacySSEVectorMnemonic(mnem) {
+			violations = append(violations, fmt.Sprintf("legacy non-VEX SSE instruction in AVX2 kernel %s: %s (%s)", curSym, insnRest, hexBytes))
+		}
+	}
+
+	for _, req := range requiredSymbols {
+		if insnCounts[req] == 0 {
+			violations = append(violations, fmt.Sprintf("missing or empty required AVX2 symbol %s", req))
+		}
+	}
+	for sym, seen := range requireVZeroUpper {
+		if insnCounts[sym] > 0 && !seen {
+			violations = append(violations, fmt.Sprintf("missing VZEROUPPER in %s", sym))
+		}
+	}
+	return violations
+}
+
+// TestAVX2TierDisassemblyNoEVEXOrLegacySSE compiles an unstripped test binary
+// (`go test` strips symbol tables from ephemeral binaries by default) and
+// inspects `go tool objdump` output to verify that:
+//  1. Zero non-AVX512 symbols emit EVEX-encoded instructions (0x62 prefix,
+//     X16..X31, Y16..Y31, Z0..Z31, K0..K7, VMOVDQU64/VMOVDQA64), catching
+//     register-pressure spills into Y16+ even when tests run on AVX-512 hosts.
+//  2. Zero AVX2/VAES SIMD kernel symbols emit legacy non-VEX SSE vector
+//     instructions (which suffer AVX-SSE transition penalties with dirty YMMs).
+//  3. Every AVX2 entry point executes VZEROUPPER before returning to callers.
+func TestAVX2TierDisassemblyNoEVEXOrLegacySSE(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping objdump disassembly build in -short mode")
+	}
+	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
+	if _, statErr := os.Stat(goBin); statErr != nil {
+		var lookErr error
+		goBin, lookErr = exec.LookPath("go")
+		if lookErr != nil {
+			t.Fatalf("locate go toolchain for objdump: stat=%v lookpath=%v", statErr, lookErr)
+		}
+	}
+
+	var disasm string
+	if exe, exeErr := os.Executable(); exeErr == nil {
+		if out, objErr := exec.Command(goBin, "tool", "objdump", "-s", `^github\.com/greatliontech/xaes\.`, exe).CombinedOutput(); objErr == nil {
+			disasm = string(out)
+		}
+	}
+	if disasm == "" {
+		binPath := filepath.Join(t.TempDir(), "xaes_disasm.test")
+		buildCmd := exec.Command(goBin, "test", "-c", "-o", binPath, ".")
+		buildCmd.Env = append(os.Environ(), "GOEXPERIMENT=simd")
+		if buildOut, err := buildCmd.CombinedOutput(); err != nil {
+			t.Fatalf("go test -c for objdump failed: %v\n%s", err, buildOut)
+		}
+		out, err := exec.Command(goBin, "tool", "objdump", "-s", `^github\.com/greatliontech/xaes\.`, binPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("go tool objdump failed: %v\n%s", err, out)
+		}
+		disasm = string(out)
+	}
+
+	if violations := auditAVX2Objdump(disasm); len(violations) > 0 {
+		t.Fatalf("AVX2 disassembly invariant violations (%d):\n  %s", len(violations), strings.Join(violations, "\n  "))
+	}
+
+	// Self-verify detector sensitivity against EVEX Y16+ leak, legacy SSE leak,
+	// and missing symbol regressions.
+	injectedEVEX := disasm + "\nTEXT github.com/greatliontech/xaes.(*vaesGCM256).sealAndHash256(SB) xaes_simd_amd64.go\n" +
+		"  xaes_simd_amd64.go:659\t0x5fe310\t62e3352844c300\tVPCLMULQDQ $0x0, Y3, Y9, Y16\n"
+	if v := auditAVX2Objdump(injectedEVEX); len(v) == 0 {
+		t.Fatal("auditAVX2Objdump failed to detect injected EVEX Y16 VPCLMULQDQ")
+	}
+
+	injectedLegacySSE := disasm + "\nTEXT github.com/greatliontech/xaes.deriveSubkey256VAES(SB) xaes_simd_amd64.go\n" +
+		"  xaes_simd_amd64.go:310\t0x5fcce1\t440f1030\tMOVUPS 0(AX), X14\n" +
+		"  xaes_simd_amd64.go:311\t0x5fcce5\tc5f877\tVZEROUPPER\n"
+	if v := auditAVX2Objdump(injectedLegacySSE); len(v) == 0 {
+		t.Fatal("auditAVX2Objdump failed to detect injected legacy non-VEX MOVUPS")
+	}
+
+	if v := auditAVX2Objdump(""); len(v) == 0 {
+		t.Fatal("auditAVX2Objdump failed to detect missing required symbols")
 	}
 }

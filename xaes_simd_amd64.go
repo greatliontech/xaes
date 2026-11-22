@@ -61,7 +61,6 @@ var (
 	// Counter lane increment constants.
 	ctrInit01Y = [8]uint32{0, 0, 0, 0, 0, 0, 0, 1}
 	ctrStep2Y  = [8]uint32{0, 0, 0, 2, 0, 0, 0, 2}
-	ctrStep8Y  = [8]uint32{0, 0, 0, 8, 0, 0, 0, 8}
 
 	gcmPolyArr    = [2]uint64{1, 0xc200000000000000}
 	gcmPoly256Arr = [4]uint64{1, 0xc200000000000000, 1, 0xc200000000000000}
@@ -128,21 +127,23 @@ func (b *cipherBackend) deriveSubkey(n1 [12]byte) [KeySize]byte {
 	if b.tier == tierScalar {
 		return deriveSubkeyScalar(b.block, b.k1, n1)
 	}
-	kx := deriveSubkey256VAES(&b.masterRK, &b.k1, n1)
-	archsimd.ClearAVXUpperBits()
+	var kx [KeySize]byte
+	deriveSubkey256VAES(&b.masterRK, &b.k1, n1, &kx)
 	return kx
 }
 
 func (b *cipherBackend) newGCM(n1 [12]byte) cipher.AEAD {
 	switch b.tier {
 	case tierAVX512:
-		kx := deriveSubkey256VAES(&b.masterRK, &b.k1, n1)
+		var kx [KeySize]byte
+		deriveSubkey256VAES(&b.masterRK, &b.k1, n1, &kx)
 		aead := newVAESGCM512(&kx)
 		clear(kx[:])
 		archsimd.ClearAVXUpperBits()
 		return aead
 	case tierAVX2:
-		kx := deriveSubkey256VAES(&b.masterRK, &b.k1, n1)
+		var kx [KeySize]byte
+		deriveSubkey256VAES(&b.masterRK, &b.k1, n1, &kx)
 		aead := newVAESGCM256(&kx)
 		clear(kx[:])
 		archsimd.ClearAVXUpperBits()
@@ -276,10 +277,12 @@ func encryptBlock128(rk *[15][4]uint32, src, dst *[16]byte) {
 }
 
 // deriveSubkey256VAES derives the 256-bit subkey KX = AES_K(M1) || AES_K(M2)
-// by encrypting both 128-bit blocks in parallel inside one 256-bit YMM register.
+// by encrypting both 128-bit blocks in parallel inside one 256-bit YMM register,
+// storing directly into *kx and clearing upper AVX bits before returning so
+// scalar callers never execute legacy SSE moves with dirty YMM state.
 //
 //go:noinline
-func deriveSubkey256VAES(masterRK *[15][4]uint32, k1 *[16]byte, n1 [12]byte) [KeySize]byte {
+func deriveSubkey256VAES(masterRK *[15][4]uint32, k1 *[16]byte, n1 [12]byte, kx *[KeySize]byte) {
 	w0 := uint64(0x00580100) | (uint64(binary.LittleEndian.Uint32(n1[0:4])) << 32)
 	w1 := binary.LittleEndian.Uint64(n1[4:12])
 	w2 := uint64(0x00580200) | (uint64(binary.LittleEndian.Uint32(n1[0:4])) << 32)
@@ -305,9 +308,8 @@ func deriveSubkey256VAES(masterRK *[15][4]uint32, k1 *[16]byte, n1 [12]byte) [Ke
 		}
 	}
 
-	var kx [KeySize]byte
-	blk.StoreArray(&kx)
-	return kx
+	blk.StoreArray(kx)
+	archsimd.ClearAVXUpperBits()
 }
 
 func computeH1Shifted(hRaw *[16]byte) [2]uint64 {
@@ -466,60 +468,90 @@ func (g *vaesGCM256) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte
 	return ret, nil
 }
 
+// ghash8Blocks256 hashes 128 bytes (8 AES blocks) into y using 256-bit
+// VPCLMULQDQ. Initializing on pair 0 and accumulating pairs 1..3 in a loop
+// bounds each basic block to a single data YMM and a single key-power YMM (~8
+// live YMMs total), staying well within VEX-encoded Y0..Y14 so Go's
+// OpAMD64VPCLMULQDQ256 w21 register mask never allocates EVEX Y16+ registers on
+// AVX2+VAES CPUs without AVX-512.
+func ghash8Blocks256(g *vaesGCM256, y archsimd.Uint64x4, data *[128]byte) archsimd.Uint64x4 {
+	bswap32 := archsimd.LoadInt8x32Array(&bswap32Mask)
+	d0 := archsimd.LoadUint8x32(data[0:32]).PermuteOrZeroGrouped(bswap32).AsUint64x4().Xor(y)
+	hp0 := archsimd.LoadUint64x4Array(&g.hPair[0])
+	lo := d0.CarrylessMultiplyEven(hp0)
+	hi := d0.CarrylessMultiplyOdd(hp0)
+	mid := d0.CarrylessMultiplyEvenOdd(hp0).Xor(d0.CarrylessMultiplyOddEven(hp0))
+
+	for p := 1; p < 4; p++ {
+		d := archsimd.LoadUint8x32(data[p*32 : p*32+32]).PermuteOrZeroGrouped(bswap32).AsUint64x4()
+		hp := archsimd.LoadUint64x4Array(&g.hPair[p])
+		lo = lo.Xor(d.CarrylessMultiplyEven(hp))
+		hi = hi.Xor(d.CarrylessMultiplyOdd(hp))
+		mid = mid.Xor(d.CarrylessMultiplyEvenOdd(hp)).Xor(d.CarrylessMultiplyOddEven(hp))
+	}
+
+	return ghashReduce256(lo, mid, hi, archsimd.LoadUint64x4Array(&gcmPoly256Arr), archsimd.BroadcastUint64x4(0))
+}
+
 //go:noinline
 func ghashBlocks256(g *vaesGCM256, yState *[4]uint64, data []byte) {
 	y := archsimd.LoadUint64x4Array(yState)
-	bswap32 := archsimd.LoadInt8x32Array(&bswap32Mask)
-	poly := archsimd.LoadUint64x4Array(&gcmPoly256Arr)
-	zero := archsimd.BroadcastUint64x4(0)
 
 	for len(data) >= 128 {
-		d0 := archsimd.LoadUint8x32(data[0:32]).PermuteOrZeroGrouped(bswap32).AsUint64x4().Xor(y)
-		d1 := archsimd.LoadUint8x32(data[32:64]).PermuteOrZeroGrouped(bswap32).AsUint64x4()
-		d2 := archsimd.LoadUint8x32(data[64:96]).PermuteOrZeroGrouped(bswap32).AsUint64x4()
-		d3 := archsimd.LoadUint8x32(data[96:128]).PermuteOrZeroGrouped(bswap32).AsUint64x4()
-
-		hp0 := archsimd.LoadUint64x4Array(&g.hPair[0])
-		lo := d0.CarrylessMultiplyEven(hp0)
-		hi := d0.CarrylessMultiplyOdd(hp0)
-		mid := d0.CarrylessMultiplyEvenOdd(hp0).Xor(d0.CarrylessMultiplyOddEven(hp0))
-
-		hp1 := archsimd.LoadUint64x4Array(&g.hPair[1])
-		lo = lo.Xor(d1.CarrylessMultiplyEven(hp1))
-		hi = hi.Xor(d1.CarrylessMultiplyOdd(hp1))
-		mid = mid.Xor(d1.CarrylessMultiplyEvenOdd(hp1)).Xor(d1.CarrylessMultiplyOddEven(hp1))
-
-		hp2 := archsimd.LoadUint64x4Array(&g.hPair[2])
-		lo = lo.Xor(d2.CarrylessMultiplyEven(hp2))
-		hi = hi.Xor(d2.CarrylessMultiplyOdd(hp2))
-		mid = mid.Xor(d2.CarrylessMultiplyEvenOdd(hp2)).Xor(d2.CarrylessMultiplyOddEven(hp2))
-
-		hp3 := archsimd.LoadUint64x4Array(&g.hPair[3])
-		lo = lo.Xor(d3.CarrylessMultiplyEven(hp3))
-		hi = hi.Xor(d3.CarrylessMultiplyOdd(hp3))
-		mid = mid.Xor(d3.CarrylessMultiplyEvenOdd(hp3)).Xor(d3.CarrylessMultiplyOddEven(hp3))
-
-		y = ghashReduce256(lo, mid, hi, poly, zero)
+		y = ghash8Blocks256(g, y, (*[128]byte)(data[:128]))
 		data = data[128:]
 	}
 
-	h1 := archsimd.LoadUint64x4Array(&g.h1YMM)
-	for len(data) >= 16 {
-		lo64 := binary.LittleEndian.Uint64(data[0:8])
-		hi64 := binary.LittleEndian.Uint64(data[8:16])
-		pair := archsimd.BroadcastUint64x4(lo64).InterleaveLoGrouped(archsimd.BroadcastUint64x4(hi64))
-		blk := pair.ConcatPermute128Scalars(0, 2, zero).AsUint8x32().PermuteOrZeroGrouped(bswap32).AsUint64x4()
-		y = ghashMul256Single(y.Xor(blk), h1, poly, zero)
-		data = data[16:]
-	}
 	if len(data) > 0 {
-		blk := loadPartialVec256(data).PermuteOrZeroGrouped(bswap32).AsUint64x4()
-		y = ghashMul256Single(y.Xor(blk), h1, poly, zero)
+		bswap32 := archsimd.LoadInt8x32Array(&bswap32Mask)
+		poly := archsimd.LoadUint64x4Array(&gcmPoly256Arr)
+		zero := archsimd.BroadcastUint64x4(0)
+
+		if len(data) >= 64 {
+			d0 := archsimd.LoadUint8x32(data[0:32]).PermuteOrZeroGrouped(bswap32).AsUint64x4().Xor(y)
+			d1 := archsimd.LoadUint8x32(data[32:64]).PermuteOrZeroGrouped(bswap32).AsUint64x4()
+			hp2 := archsimd.LoadUint64x4Array(&g.hPair[2])
+			hp3 := archsimd.LoadUint64x4Array(&g.hPair[3])
+			lo := d0.CarrylessMultiplyEven(hp2).Xor(d1.CarrylessMultiplyEven(hp3))
+			hi := d0.CarrylessMultiplyOdd(hp2).Xor(d1.CarrylessMultiplyOdd(hp3))
+			mid := d0.CarrylessMultiplyEvenOdd(hp2).Xor(d0.CarrylessMultiplyOddEven(hp2)).
+				Xor(d1.CarrylessMultiplyEvenOdd(hp3)).Xor(d1.CarrylessMultiplyOddEven(hp3))
+			y = ghashReduce256(lo, mid, hi, poly, zero)
+			data = data[64:]
+		}
+
+		if len(data) >= 32 {
+			d0 := archsimd.LoadUint8x32(data[0:32]).PermuteOrZeroGrouped(bswap32).AsUint64x4().Xor(y)
+			hp3 := archsimd.LoadUint64x4Array(&g.hPair[3])
+			lo := d0.CarrylessMultiplyEven(hp3)
+			hi := d0.CarrylessMultiplyOdd(hp3)
+			mid := d0.CarrylessMultiplyEvenOdd(hp3).Xor(d0.CarrylessMultiplyOddEven(hp3))
+			y = ghashReduce256(lo, mid, hi, poly, zero)
+			data = data[32:]
+		}
+
+		if len(data) >= 16 {
+			h1 := archsimd.LoadUint64x4Array(&g.h1YMM)
+			lo64 := binary.LittleEndian.Uint64(data[0:8])
+			hi64 := binary.LittleEndian.Uint64(data[8:16])
+			pair := archsimd.BroadcastUint64x4(lo64).InterleaveLoGrouped(archsimd.BroadcastUint64x4(hi64))
+			blk := pair.ConcatPermute128Scalars(0, 2, zero).AsUint8x32().PermuteOrZeroGrouped(bswap32).AsUint64x4()
+			y = ghashMul256Single(y.Xor(blk), h1, poly, zero)
+			data = data[16:]
+		}
+		if len(data) > 0 {
+			h1 := archsimd.LoadUint64x4Array(&g.h1YMM)
+			blk := loadPartialVec256(data).PermuteOrZeroGrouped(bswap32).AsUint64x4()
+			y = ghashMul256Single(y.Xor(blk), h1, poly, zero)
+		}
 	}
 	y.StoreArray(yState)
 }
 
-func encrypt4Blocks256(g *vaesGCM256, cVec0, step2 archsimd.Uint32x8, ctrSwap32 archsimd.Int8x32) (archsimd.Uint8x32, archsimd.Uint8x32, archsimd.Uint8x32, archsimd.Uint8x32) {
+func encrypt4Blocks256(g *vaesGCM256, nonce *[gcmNonceSize]byte, ctr uint32) (archsimd.Uint8x32, archsimd.Uint8x32, archsimd.Uint8x32, archsimd.Uint8x32) {
+	cVec0 := makeCtrVec256(nonce, ctr)
+	step2 := archsimd.LoadUint32x8Array(&ctrStep2Y)
+	ctrSwap32 := archsimd.LoadInt8x32Array(&ctrSwap32Mask)
 	cVec1 := cVec0.Add(step2)
 	cVec2 := cVec1.Add(step2)
 	cVec3 := cVec2.Add(step2)
@@ -629,53 +661,20 @@ func (g *vaesGCM256) sealAndHash256(dst, plain []byte, nonce *[gcmNonceSize]byte
 
 	if len(plain) >= 128 {
 		y := archsimd.LoadUint64x4Array(yState)
-		ctrSwap32 := archsimd.LoadInt8x32Array(&ctrSwap32Mask)
-		bswap32 := archsimd.LoadInt8x32Array(&bswap32Mask)
-		step2 := archsimd.LoadUint32x8Array(&ctrStep2Y)
-		step8 := archsimd.LoadUint32x8Array(&ctrStep8Y)
-		cVec0 := makeCtrVec256(nonce, ctr)
 
 		for len(plain)-off >= 128 {
-			b0, b1, b2, b3 := encrypt4Blocks256(g, cVec0, step2, ctrSwap32)
-			cVec0 = cVec0.Add(step8)
+			src128 := (*[128]byte)(plain[off : off+128])
+			dst128 := (*[128]byte)(dst[off : off+128])
+
+			b0, b1, b2, b3 := encrypt4Blocks256(g, nonce, ctr)
 			ctr += 8
 
-			ct0 := b0.Xor(archsimd.LoadUint8x32(plain[off : off+32]))
-			ct1 := b1.Xor(archsimd.LoadUint8x32(plain[off+32 : off+64]))
-			ct2 := b2.Xor(archsimd.LoadUint8x32(plain[off+64 : off+96]))
-			ct3 := b3.Xor(archsimd.LoadUint8x32(plain[off+96 : off+128]))
+			b0.Xor(archsimd.LoadUint8x32(src128[0:32])).Store(dst128[0:32])
+			b1.Xor(archsimd.LoadUint8x32(src128[32:64])).Store(dst128[32:64])
+			b2.Xor(archsimd.LoadUint8x32(src128[64:96])).Store(dst128[64:96])
+			b3.Xor(archsimd.LoadUint8x32(src128[96:128])).Store(dst128[96:128])
 
-			ct0.Store(dst[off : off+32])
-			ct1.Store(dst[off+32 : off+64])
-			ct2.Store(dst[off+64 : off+96])
-			ct3.Store(dst[off+96 : off+128])
-
-			d0 := ct0.PermuteOrZeroGrouped(bswap32).AsUint64x4().Xor(y)
-			d1 := ct1.PermuteOrZeroGrouped(bswap32).AsUint64x4()
-			d2 := ct2.PermuteOrZeroGrouped(bswap32).AsUint64x4()
-			d3 := ct3.PermuteOrZeroGrouped(bswap32).AsUint64x4()
-
-			hp0 := archsimd.LoadUint64x4Array(&g.hPair[0])
-			lo := d0.CarrylessMultiplyEven(hp0)
-			hi := d0.CarrylessMultiplyOdd(hp0)
-			mid := d0.CarrylessMultiplyEvenOdd(hp0).Xor(d0.CarrylessMultiplyOddEven(hp0))
-
-			hp1 := archsimd.LoadUint64x4Array(&g.hPair[1])
-			lo = lo.Xor(d1.CarrylessMultiplyEven(hp1))
-			hi = hi.Xor(d1.CarrylessMultiplyOdd(hp1))
-			mid = mid.Xor(d1.CarrylessMultiplyEvenOdd(hp1)).Xor(d1.CarrylessMultiplyOddEven(hp1))
-
-			hp2 := archsimd.LoadUint64x4Array(&g.hPair[2])
-			lo = lo.Xor(d2.CarrylessMultiplyEven(hp2))
-			hi = hi.Xor(d2.CarrylessMultiplyOdd(hp2))
-			mid = mid.Xor(d2.CarrylessMultiplyEvenOdd(hp2)).Xor(d2.CarrylessMultiplyOddEven(hp2))
-
-			hp3 := archsimd.LoadUint64x4Array(&g.hPair[3])
-			lo = lo.Xor(d3.CarrylessMultiplyEven(hp3))
-			hi = hi.Xor(d3.CarrylessMultiplyOdd(hp3))
-			mid = mid.Xor(d3.CarrylessMultiplyEvenOdd(hp3)).Xor(d3.CarrylessMultiplyOddEven(hp3))
-
-			y = ghashReduce256(lo, mid, hi, archsimd.LoadUint64x4Array(&gcmPoly256Arr), archsimd.BroadcastUint64x4(0))
+			y = ghash8Blocks256(g, y, dst128)
 			off += 128
 		}
 		y.StoreArray(yState)
@@ -694,48 +693,20 @@ func (g *vaesGCM256) openAndHash256(dst, ct []byte, nonce *[gcmNonceSize]byte, y
 
 	if len(ct) >= 128 {
 		y := archsimd.LoadUint64x4Array(yState)
-		ctrSwap32 := archsimd.LoadInt8x32Array(&ctrSwap32Mask)
-		bswap32 := archsimd.LoadInt8x32Array(&bswap32Mask)
-		step2 := archsimd.LoadUint32x8Array(&ctrStep2Y)
-		step8 := archsimd.LoadUint32x8Array(&ctrStep8Y)
-		cVec0 := makeCtrVec256(nonce, ctr)
 
 		for len(ct)-off >= 128 {
-			d0 := archsimd.LoadUint8x32(ct[off : off+32]).PermuteOrZeroGrouped(bswap32).AsUint64x4().Xor(y)
-			d1 := archsimd.LoadUint8x32(ct[off+32 : off+64]).PermuteOrZeroGrouped(bswap32).AsUint64x4()
-			d2 := archsimd.LoadUint8x32(ct[off+64 : off+96]).PermuteOrZeroGrouped(bswap32).AsUint64x4()
-			d3 := archsimd.LoadUint8x32(ct[off+96 : off+128]).PermuteOrZeroGrouped(bswap32).AsUint64x4()
+			ct128 := (*[128]byte)(ct[off : off+128])
+			dst128 := (*[128]byte)(dst[off : off+128])
 
-			hp0 := archsimd.LoadUint64x4Array(&g.hPair[0])
-			lo := d0.CarrylessMultiplyEven(hp0)
-			hi := d0.CarrylessMultiplyOdd(hp0)
-			mid := d0.CarrylessMultiplyEvenOdd(hp0).Xor(d0.CarrylessMultiplyOddEven(hp0))
+			y = ghash8Blocks256(g, y, ct128)
 
-			hp1 := archsimd.LoadUint64x4Array(&g.hPair[1])
-			lo = lo.Xor(d1.CarrylessMultiplyEven(hp1))
-			hi = hi.Xor(d1.CarrylessMultiplyOdd(hp1))
-			mid = mid.Xor(d1.CarrylessMultiplyEvenOdd(hp1)).Xor(d1.CarrylessMultiplyOddEven(hp1))
-
-			hp2 := archsimd.LoadUint64x4Array(&g.hPair[2])
-			lo = lo.Xor(d2.CarrylessMultiplyEven(hp2))
-			hi = hi.Xor(d2.CarrylessMultiplyOdd(hp2))
-			mid = mid.Xor(d2.CarrylessMultiplyEvenOdd(hp2)).Xor(d2.CarrylessMultiplyOddEven(hp2))
-
-			hp3 := archsimd.LoadUint64x4Array(&g.hPair[3])
-			lo = lo.Xor(d3.CarrylessMultiplyEven(hp3))
-			hi = hi.Xor(d3.CarrylessMultiplyOdd(hp3))
-			mid = mid.Xor(d3.CarrylessMultiplyEvenOdd(hp3)).Xor(d3.CarrylessMultiplyOddEven(hp3))
-
-			y = ghashReduce256(lo, mid, hi, archsimd.LoadUint64x4Array(&gcmPoly256Arr), archsimd.BroadcastUint64x4(0))
-
-			b0, b1, b2, b3 := encrypt4Blocks256(g, cVec0, step2, ctrSwap32)
-			cVec0 = cVec0.Add(step8)
+			b0, b1, b2, b3 := encrypt4Blocks256(g, nonce, ctr)
 			ctr += 8
 
-			b0.Xor(archsimd.LoadUint8x32(ct[off : off+32])).Store(dst[off : off+32])
-			b1.Xor(archsimd.LoadUint8x32(ct[off+32 : off+64])).Store(dst[off+32 : off+64])
-			b2.Xor(archsimd.LoadUint8x32(ct[off+64 : off+96])).Store(dst[off+64 : off+96])
-			b3.Xor(archsimd.LoadUint8x32(ct[off+96 : off+128])).Store(dst[off+96 : off+128])
+			b0.Xor(archsimd.LoadUint8x32(ct128[0:32])).Store(dst128[0:32])
+			b1.Xor(archsimd.LoadUint8x32(ct128[32:64])).Store(dst128[32:64])
+			b2.Xor(archsimd.LoadUint8x32(ct128[64:96])).Store(dst128[64:96])
+			b3.Xor(archsimd.LoadUint8x32(ct128[96:128])).Store(dst128[96:128])
 			off += 128
 		}
 		y.StoreArray(yState)
