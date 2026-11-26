@@ -24,7 +24,9 @@ func newCipherTierForTest(t testing.TB, key []byte, tier simdTier) *Cipher {
 	var keyCopy [KeySize]byte
 	copy(keyCopy[:], key)
 	c := &Cipher{randReader: rand.Reader}
-	c.initBackendTier(&keyCopy, tier)
+	b := &cipherBackend{}
+	b.initBackendTier(&keyCopy, tier)
+	c.backend.Store(b)
 	if err := c.rotateSealEpoch(nil); err != nil {
 		t.Fatal(err)
 	}
@@ -134,6 +136,12 @@ func TestSIMDTiersC2SP10000AccumulatedVector(t *testing.T) {
 			if !bytes.Equal(got[:], wantAcc) {
 				t.Fatalf("%s 10,000-iter digest = %x, want %x", tierCase.name, got, wantAcc)
 			}
+			gotOneShot := runC2SPAccumulatedVectorMode(t, 10_000, true, func(key []byte) *Cipher {
+				return newCipherTierForTest(t, key, tierCase.tier)
+			})
+			if !bytes.Equal(gotOneShot[:], wantAcc) {
+				t.Fatalf("%s 10,000-iter one-shot digest = %x, want %x", tierCase.name, gotOneShot, wantAcc)
+			}
 		})
 	}
 }
@@ -179,8 +187,8 @@ func TestSIMDTiersDifferentialBoundaryMatrix(t *testing.T) {
 				c := newCipherTierForTest(t, key, tierCase.tier)
 				cStd := newCipherTierForTest(t, key, tierScalar)
 
-				if c.k1 != cStd.k1 {
-					t.Fatalf("key %d K1 = %x, want %x", kIdx, c.k1, cStd.k1)
+				if c.backend.Load().k1 != cStd.backend.Load().k1 {
+					t.Fatalf("key %d K1 = %x, want %x", kIdx, c.backend.Load().k1, cStd.backend.Load().k1)
 				}
 				kxGot := c.deriveSubkey([12]byte(nonce[:12]))
 				kxStd := cStd.deriveSubkey([12]byte(nonce[:12]))
@@ -198,6 +206,14 @@ func TestSIMDTiersDifferentialBoundaryMatrix(t *testing.T) {
 					got := c.SealWithNonce(nil, nonce, plain, aad)
 					if !bytes.Equal(got, want) {
 						t.Fatalf("pLen=%d aLen=%d SealWithNonce mismatch", pLen, aLen)
+					}
+					gotOS := c.SealOneShot(nil, nonce, plain, aad)
+					if !bytes.Equal(gotOS, want) {
+						t.Fatalf("pLen=%d aLen=%d SealOneShot mismatch", pLen, aLen)
+					}
+					decOS, err := c.OpenOneShot(nil, nonce, gotOS, aad)
+					if err != nil || !bytes.Equal(decOS, plain) {
+						t.Fatalf("pLen=%d aLen=%d OpenOneShot failed: %v", pLen, aLen, err)
 					}
 
 					dstPrefix := []byte("PREFIX:")
@@ -243,6 +259,40 @@ func TestSIMDTiersDifferentialBoundaryMatrix(t *testing.T) {
 					decInPlace, err := c.Open(inPlaceCT[:0], nonce, inPlaceCT, aad)
 					if err != nil || !bytes.Equal(decInPlace, plain) {
 						t.Fatalf("pLen=%d aLen=%d in-place Open failed: %v", pLen, aLen, err)
+					}
+
+					// Per-tier in-place SealOneShot + tampered-OpenOneShot zeroing + capped/prefixed dst preservation.
+					inPlaceOS := make([]byte, len(dstPrefix)+pLen, len(dstPrefix)+pLen+TagSize)
+					copy(inPlaceOS[:len(dstPrefix)], dstPrefix)
+					copy(inPlaceOS[len(dstPrefix):], plain)
+					sealedOS := c.SealOneShot(inPlaceOS[:len(dstPrefix)], nonce, inPlaceOS[len(dstPrefix):], aad)
+					if !bytes.Equal(sealedOS[:len(dstPrefix)], dstPrefix) || !bytes.Equal(sealedOS[len(dstPrefix):], want) {
+						t.Fatalf("pLen=%d aLen=%d in-place SealOneShot mismatch", pLen, aLen)
+					}
+
+					tamperedOS := bytes.Clone(sealedOS)
+					tamperedOS[len(tamperedOS)-1] ^= 0x80
+					cappedOS := bytes.Repeat([]byte{0xee}, 8)
+					if _, err := c.OpenOneShot(cappedOS[:4:4], nonce, tamperedOS[len(dstPrefix):], aad); !errors.Is(err, ErrOpen) {
+						t.Fatalf("pLen=%d aLen=%d OpenOneShot tampered tag accepted (capped): %v", pLen, aLen, err)
+					}
+					if !bytes.Equal(cappedOS, bytes.Repeat([]byte{0xee}, 8)) {
+						t.Fatalf("pLen=%d aLen=%d failed OpenOneShot mutated capped backing array", pLen, aLen)
+					}
+					if _, err := c.OpenOneShot(tamperedOS[:len(dstPrefix)], nonce, tamperedOS[len(dstPrefix):], aad); !errors.Is(err, ErrOpen) {
+						t.Fatalf("pLen=%d aLen=%d in-place OpenOneShot tampered tag accepted: %v", pLen, aLen, err)
+					}
+					if !bytes.Equal(tamperedOS[:len(dstPrefix)], dstPrefix) {
+						t.Fatalf("pLen=%d aLen=%d failed OpenOneShot clobbered dst prefix", pLen, aLen)
+					}
+					for z := 0; z < pLen; z++ {
+						if tamperedOS[len(dstPrefix)+z] != 0 {
+							t.Fatalf("pLen=%d aLen=%d failed OpenOneShot left non-zero byte at %d", pLen, aLen, z)
+						}
+					}
+					decInPlaceOS, err := c.OpenOneShot(sealedOS[:len(dstPrefix)], nonce, sealedOS[len(dstPrefix):], aad)
+					if err != nil || !bytes.Equal(decInPlaceOS[:len(dstPrefix)], dstPrefix) || !bytes.Equal(decInPlaceOS[len(dstPrefix):], plain) {
+						t.Fatalf("pLen=%d aLen=%d in-place OpenOneShot failed: %v", pLen, aLen, err)
 					}
 				}
 
@@ -344,6 +394,84 @@ func TestSIMDTiersDifferentialBoundaryMatrix(t *testing.T) {
 				expectPanic("Open AAD overlap tampered tag", func() {
 					_, _ = aead.Open(overlapBuf[:0], ns[12:24], validCT, overlapBuf[8:24])
 				})
+				for sLen := 0; sLen < TagSize; sLen++ {
+					if _, err := c.OpenOneShot(nil, nonce, make([]byte, sLen), nil); !errors.Is(err, ErrOpen) {
+						t.Fatalf("OpenOneShot short ciphertext len=%d returned %v, want ErrOpen", sLen, err)
+					}
+				}
+				expectPanic("SealOneShot inexact overlap +1", func() {
+					_ = c.SealOneShot(overlapBuf[:0], nonce, overlapBuf[1:17], nil)
+				})
+				expectPanic("SealOneShot inexact overlap -1", func() {
+					_ = c.SealOneShot(overlapBuf[1:1], nonce, overlapBuf[0:16], nil)
+				})
+				expectPanic("SealOneShot AAD overlap", func() {
+					_ = c.SealOneShot(overlapBuf[:0], nonce, overlapBuf[:16], overlapBuf[8:24])
+				})
+				validOSCT := c.SealOneShot(nil, nonce, make([]byte, 32), nil)
+				copy(overlapBuf[1:], validOSCT)
+				expectPanic("OpenOneShot inexact overlap valid tag", func() {
+					_, _ = c.OpenOneShot(overlapBuf[:0], nonce, overlapBuf[1:1+len(validOSCT)], nil)
+				})
+				overlapBuf[1+len(validOSCT)-1] ^= 0xff
+				expectPanic("OpenOneShot inexact overlap tampered tag", func() {
+					_, _ = c.OpenOneShot(overlapBuf[:0], nonce, overlapBuf[1:1+len(validOSCT)], nil)
+				})
+				expectPanic("OpenOneShot AAD overlap", func() {
+					_, _ = c.OpenOneShot(overlapBuf[:0], nonce, validOSCT, overlapBuf[8:24])
+				})
+
+				// dst-overlapping-nonce parity across AEAD Seal/Open, SealWithNonce/Open, and SealOneShot/OpenOneShot.
+				for _, pLen := range []int{0, 12, 16, 24, 129, 513} {
+					plain := bytes.Clone(maxPlain[:pLen])
+					aad := maxAAD[:36]
+					want24 := cStd.SealWithNonce(nil, nonce, plain, aad)
+
+					nb := make([]byte, NonceSize, NonceSize+pLen+TagSize)
+					copy(nb, nonce)
+					if got := c.SealOneShot(nb[:0], nb[:NonceSize], plain, aad); !bytes.Equal(got, want24) {
+						t.Fatalf("tier %s pLen=%d SealOneShot dst-overlapping-nonce mismatch", tierCase.name, pLen)
+					}
+					copy(nb[:NonceSize], nonce)
+					if got := c.SealWithNonce(nb[:0], nb[:NonceSize], plain, aad); !bytes.Equal(got, want24) {
+						t.Fatalf("tier %s pLen=%d SealWithNonce dst-overlapping-nonce mismatch", tierCase.name, pLen)
+					}
+					copy(nb[:NonceSize], nonce)
+					if dec, err := c.OpenOneShot(nb[:0], nb[:NonceSize], want24, aad); err != nil || !bytes.Equal(dec, plain) {
+						t.Fatalf("tier %s pLen=%d OpenOneShot dst-overlapping-nonce failed: %v", tierCase.name, pLen, err)
+					}
+					copy(nb[:NonceSize], nonce)
+					if dec, err := c.Open(nb[:0], nb[:NonceSize], want24, aad); err != nil || !bytes.Equal(dec, plain) {
+						t.Fatalf("tier %s pLen=%d Open dst-overlapping-nonce failed: %v", tierCase.name, pLen, err)
+					}
+					if pLen <= NonceSize {
+						pf := append(bytes.Clone(nonce), want24...)
+						if dec, err := c.OpenOneShot(pf[:0], pf[:NonceSize], pf[NonceSize:], aad); err != nil || !bytes.Equal(dec, plain) {
+							t.Fatalf("tier %s pLen=%d OpenOneShot prefix-nonce failed: %v", tierCase.name, pLen, err)
+						}
+						pf2 := append(bytes.Clone(nonce), want24...)
+						if dec, err := c.Open(pf2[:0], pf2[:NonceSize], pf2[NonceSize:], aad); err != nil || !bytes.Equal(dec, plain) {
+							t.Fatalf("tier %s pLen=%d Open prefix-nonce failed: %v", tierCase.name, pLen, err)
+						}
+					}
+
+					want12 := aead.Seal(nil, bytes.Clone(ns[12:24]), plain, aad)
+					nb12 := make([]byte, 12, 12+pLen+TagSize)
+					copy(nb12, ns[12:24])
+					if got := aead.Seal(nb12[:0], nb12[:12], plain, aad); !bytes.Equal(got, want12) {
+						t.Fatalf("tier %s pLen=%d aead.Seal dst-overlapping-nonce mismatch", tierCase.name, pLen)
+					}
+					copy(nb12[:12], ns[12:24])
+					if dec, err := aead.Open(nb12[:0], nb12[:12], want12, aad); err != nil || !bytes.Equal(dec, plain) {
+						t.Fatalf("tier %s pLen=%d aead.Open dst-overlapping-nonce failed: %v", tierCase.name, pLen, err)
+					}
+					if pLen <= 12 {
+						pf12 := append(bytes.Clone(ns[12:24]), want12...)
+						if dec, err := aead.Open(pf12[:0], pf12[:12], pf12[12:], aad); err != nil || !bytes.Equal(dec, plain) {
+							t.Fatalf("tier %s pLen=%d aead.Open prefix-nonce failed: %v", tierCase.name, pLen, err)
+						}
+					}
+				}
 
 				// 5. Pre-sized non-zero dst prefix (in-place frame layout) + 0-alloc hot path on this tier.
 				const hdrLen = 19
@@ -494,6 +622,155 @@ func TestSIMD32BitCounterWrapAndEmptyGHASH(t *testing.T) {
 
 	if detectSIMDTier() >= tierAVX512 {
 		verifyCtrWrap512(t, &kx, &nonce, startCtr, wantY)
+	}
+}
+
+func TestSIMDOneShotZeroAllocCacheBypassAndScheduleWipe(t *testing.T) {
+	hw := detectSIMDTier()
+	if hw < tierAVX2 {
+		t.Skip("CPU lacks AVX2+VAES+VPCLMULQDQ")
+	}
+
+	// 1. Direct verification of stack schedule & subkey wiping helpers.
+	kx256 := [KeySize]byte{0x11, 0x22, 0x33, 0x44, 0x55}
+	var g256 vaesGCM256
+	initVAESGCM256(&g256, &kx256)
+	archsimd.ClearAVXUpperBits()
+	if g256 == (vaesGCM256{}) {
+		t.Fatal("initVAESGCM256 produced all-zero schedule")
+	}
+	wipeOneShot256(&g256, &kx256)
+	if kx256 != ([KeySize]byte{}) || g256 != (vaesGCM256{}) {
+		t.Fatal("wipeOneShot256 did not completely zero kx and vaesGCM256")
+	}
+	if hw >= tierAVX512 {
+		verifyWipe512(t)
+	}
+
+	// 2. Zero allocations (0 allocs/op) and zero openCache touches across 0 B,
+	//    64 B, 4 KiB, and 64 KiB payloads with fresh random 24B nonces on every
+	//    call across every hardware SIMD tier.
+	key := bytes.Repeat([]byte{0x73}, KeySize)
+	maxPlain := make([]byte, 64<<10)
+	for i := range maxPlain {
+		maxPlain[i] = byte(i*23 + 5)
+	}
+
+	for _, tierCase := range availableTestTiers() {
+		if tierCase.tier == tierScalar {
+			continue
+		}
+		t.Run(tierCase.name, func(t *testing.T) {
+			c := newCipherTierForTest(t, key, tierCase.tier)
+			for i := range c.openCache {
+				c.openCache[i].Store(nil)
+			}
+
+			for _, pLen := range []int{0, 64, 4 << 10, 64 << 10} {
+				plain := maxPlain[:pLen]
+				ctDst := make([]byte, 0, pLen+TagSize)
+				ptDst := make([]byte, 0, pLen)
+
+				const nonceCount = 128
+				randomNonces := make([][NonceSize]byte, nonceCount)
+				preSealed := make([][]byte, nonceCount)
+				for i := 0; i < nonceCount; i++ {
+					if _, err := rand.Read(randomNonces[i][:]); err != nil {
+						t.Fatal(err)
+					}
+					var aadInit [36]byte
+					binary.LittleEndian.PutUint64(aadInit[0:8], uint64(i))
+					preSealed[i] = c.SealOneShot(nil, randomNonces[i][:], plain, aadInit[:])
+				}
+
+				sealIdx := 0
+				sealAllocs := testing.AllocsPerRun(100, func() {
+					// Stack-allocated nonce and AAD prove caller slices never escape.
+					var nonce [NonceSize]byte
+					nonce = randomNonces[sealIdx&(nonceCount-1)]
+					nonce[16] ^= byte(sealIdx)
+					var aad [36]byte
+					binary.LittleEndian.PutUint64(aad[0:8], uint64(sealIdx))
+					ctDst = c.SealOneShot(ctDst[:0], nonce[:], plain, aad[:])
+					sealIdx++
+				})
+				if sealAllocs != 0 {
+					t.Fatalf("tier %s pLen=%d SealOneShot allocated %v allocs/op, want 0", tierCase.name, pLen, sealAllocs)
+				}
+
+				openIdx := 0
+				openAllocs := testing.AllocsPerRun(100, func() {
+					idx := openIdx & (nonceCount - 1)
+					var nonce [NonceSize]byte
+					nonce = randomNonces[idx]
+					var aad [36]byte
+					binary.LittleEndian.PutUint64(aad[0:8], uint64(idx))
+					var err error
+					ptDst, err = c.OpenOneShot(ptDst[:0], nonce[:], preSealed[idx], aad[:])
+					if err != nil {
+						t.Fatal(err)
+					}
+					openIdx++
+				})
+				if openAllocs != 0 {
+					t.Fatalf("tier %s pLen=%d OpenOneShot allocated %v allocs/op, want 0", tierCase.name, pLen, openAllocs)
+				}
+
+				for s := range c.openCache {
+					if c.openCache[s].Load() != nil {
+						t.Fatalf("tier %s pLen=%d OneShot populated openCache[%d]", tierCase.name, pLen, s)
+					}
+				}
+			}
+		})
+	}
+
+	// 3. Cross-tier interoperability across SealOneShot/OpenOneShot and SealWithNonce/Open.
+	tiers := availableTestTiers()
+	for _, sTier := range tiers {
+		for _, oTier := range tiers {
+			cs := newCipherTierForTest(t, key, sTier.tier)
+			co := newCipherTierForTest(t, key, oTier.tier)
+			for _, pLen := range []int{0, 15, 64, 256, 513, 4096, 65536} {
+				var nonce [NonceSize]byte
+				if _, err := rand.Read(nonce[:]); err != nil {
+					t.Fatal(err)
+				}
+				aad := []byte("cross-tier-oneshot-aad")
+				plain := maxPlain[:pLen]
+
+				ctOS := cs.SealOneShot(nil, nonce[:], plain, aad)
+				gotOS, err := co.OpenOneShot(nil, nonce[:], ctOS, aad)
+				if err != nil || !bytes.Equal(gotOS, plain) {
+					t.Fatalf("SealOneShot(%s) -> OpenOneShot(%s) pLen=%d failed: %v", sTier.name, oTier.name, pLen, err)
+				}
+				gotCached, err := co.Open(nil, nonce[:], ctOS, aad)
+				if err != nil || !bytes.Equal(gotCached, plain) {
+					t.Fatalf("SealOneShot(%s) -> Open(%s) pLen=%d failed: %v", sTier.name, oTier.name, pLen, err)
+				}
+				ctCached := cs.SealWithNonce(nil, nonce[:], plain, aad)
+				gotFromCached, err := co.OpenOneShot(nil, nonce[:], ctCached, aad)
+				if err != nil || !bytes.Equal(gotFromCached, plain) {
+					t.Fatalf("SealWithNonce(%s) -> OpenOneShot(%s) pLen=%d failed: %v", sTier.name, oTier.name, pLen, err)
+				}
+			}
+		}
+	}
+}
+
+//go:noinline
+func verifyWipe512(t *testing.T) {
+	t.Helper()
+	kx512 := [KeySize]byte{0xaa, 0xbb, 0xcc, 0xdd}
+	var g512 vaesGCM512
+	initVAESGCM512(&g512, &kx512)
+	archsimd.ClearAVXUpperBits()
+	if g512 == (vaesGCM512{}) {
+		t.Fatal("initVAESGCM512 produced all-zero schedule")
+	}
+	wipeOneShot512(&g512, &kx512)
+	if kx512 != ([KeySize]byte{}) || g512 != (vaesGCM512{}) {
+		t.Fatal("wipeOneShot512 did not completely zero kx and vaesGCM512")
 	}
 }
 
@@ -662,7 +939,13 @@ func auditAVX2Objdump(disasm string) []string {
 		"github.com/greatliontech/xaes.expandKey256VAES(SB)",
 		"github.com/greatliontech/xaes.encryptBlock128(SB)",
 		"github.com/greatliontech/xaes.deriveSubkey256VAES(SB)",
+		"github.com/greatliontech/xaes.initVAESGCM256(SB)",
 		"github.com/greatliontech/xaes.newVAESGCM256(SB)",
+		"github.com/greatliontech/xaes.wipeOneShot256(SB)",
+		"github.com/greatliontech/xaes.sealOneShot256(SB)",
+		"github.com/greatliontech/xaes.openOneShot256(SB)",
+		"github.com/greatliontech/xaes.sealOneShot512(SB)",
+		"github.com/greatliontech/xaes.openOneShot512(SB)",
 		"github.com/greatliontech/xaes.ghashBlocks256(SB)",
 		"github.com/greatliontech/xaes.ctrTail256(SB)",
 		"github.com/greatliontech/xaes.(*vaesGCM256).Seal(SB)",
@@ -675,9 +958,15 @@ func auditAVX2Objdump(disasm string) []string {
 		"github.com/greatliontech/xaes.(*vaesGCM512).Open(SB)",
 		"github.com/greatliontech/xaes.(*cipherBackend).initBackendTier(SB)",
 		"github.com/greatliontech/xaes.(*cipherBackend).newGCM(SB)",
+		"github.com/greatliontech/xaes.(*cipherBackend).sealOneShot(SB)",
+		"github.com/greatliontech/xaes.(*cipherBackend).openOneShot(SB)",
 	}
 	requireVZeroUpper := map[string]bool{
 		"github.com/greatliontech/xaes.deriveSubkey256VAES(SB)":             false,
+		"github.com/greatliontech/xaes.sealOneShot256(SB)":                  false,
+		"github.com/greatliontech/xaes.openOneShot256(SB)":                  false,
+		"github.com/greatliontech/xaes.sealOneShot512(SB)":                  false,
+		"github.com/greatliontech/xaes.openOneShot512(SB)":                  false,
 		"github.com/greatliontech/xaes.(*vaesGCM256).Seal(SB)":              false,
 		"github.com/greatliontech/xaes.(*vaesGCM256).Open(SB)":              false,
 		"github.com/greatliontech/xaes.(*vaesGCM512).Seal(SB)":              false,

@@ -43,8 +43,7 @@ type vaesGCM512 struct {
 }
 
 //go:noinline
-func newVAESGCM512(kx *[KeySize]byte) *vaesGCM512 {
-	g := &vaesGCM512{}
+func initVAESGCM512(g *vaesGCM512, kx *[KeySize]byte) {
 	expandKey256VAES(kx, &g.rk128)
 	for r := 0; r < 15; r++ {
 		copy(g.rk256[r][0:4], g.rk128[r][:])
@@ -61,7 +60,43 @@ func newVAESGCM512(kx *[KeySize]byte) *vaesGCM512 {
 			copy(g.hZMM[z][lane*2:(lane+1)*2], g.h128[pIdx][:])
 		}
 	}
+}
+
+//go:noinline
+func newVAESGCM512(kx *[KeySize]byte) *vaesGCM512 {
+	g := &vaesGCM512{}
+	initVAESGCM512(g, kx)
 	return g
+}
+
+//go:noinline
+func wipeOneShot512(g *vaesGCM512, kx *[KeySize]byte) {
+	*kx = [KeySize]byte{}
+	*g = vaesGCM512{}
+}
+
+//go:noinline
+func sealOneShot512(masterRK *[15][4]uint32, k1 *[16]byte, dst []byte, outTag *[TagSize]byte, nonce *[NonceSize]byte, plain, aad []byte) {
+	var kx [KeySize]byte
+	var g vaesGCM512
+	n2 := [gcmNonceSize]byte(nonce[12:24])
+	deriveSubkey256VAES(masterRK, k1, [12]byte(nonce[:12]), &kx)
+	initVAESGCM512(&g, &kx)
+	g.seal512(dst, outTag, &n2, plain, aad)
+	archsimd.ClearAVXUpperBits()
+	wipeOneShot512(&g, &kx)
+}
+
+//go:noinline
+func openOneShot512(masterRK *[15][4]uint32, k1 *[16]byte, dst []byte, outTag *[TagSize]byte, nonce *[NonceSize]byte, ct, aad []byte) {
+	var kx [KeySize]byte
+	var g vaesGCM512
+	n2 := [gcmNonceSize]byte(nonce[12:24])
+	deriveSubkey256VAES(masterRK, k1, [12]byte(nonce[:12]), &kx)
+	initVAESGCM512(&g, &kx)
+	g.open512(dst, outTag, &n2, ct, aad)
+	archsimd.ClearAVXUpperBits()
+	wipeOneShot512(&g, &kx)
 }
 
 func (g *vaesGCM512) NonceSize() int { return gcmNonceSize }
@@ -80,7 +115,8 @@ func (g *vaesGCM512) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 	if anyOverlap(out, additionalData) {
 		panic("xaes: invalid buffer overlap")
 	}
-	g.seal512(out[:len(plaintext)], (*[TagSize]byte)(out[len(plaintext):]), (*[gcmNonceSize]byte)(nonce), plaintext, additionalData)
+	n2 := [gcmNonceSize]byte(nonce)
+	g.seal512(out[:len(plaintext)], (*[TagSize]byte)(out[len(plaintext):]), &n2, plaintext, additionalData)
 	archsimd.ClearAVXUpperBits()
 	return ret
 }
@@ -97,10 +133,11 @@ func (g *vaesGCM512) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte
 	checkOpenOverlap(dst, ciphertext, additionalData, plainLen)
 	ctBody := ciphertext[:plainLen]
 	tag := ciphertext[plainLen:]
+	n2 := [gcmNonceSize]byte(nonce)
 
 	ret, out := sliceForAppend(dst, plainLen)
 	var expectedTag [TagSize]byte
-	g.open512(out, &expectedTag, (*[gcmNonceSize]byte)(nonce), ctBody, additionalData)
+	g.open512(out, &expectedTag, &n2, ctBody, additionalData)
 	archsimd.ClearAVXUpperBits()
 
 	if subtle.ConstantTimeCompare(expectedTag[:], tag) != 1 {

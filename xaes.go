@@ -55,6 +55,9 @@ var (
 
 	// ErrOpen reports ciphertext authentication failure or truncated trailer input.
 	ErrOpen = errors.New("xaes: message authentication failed")
+
+	// ErrZeroed reports an operation attempted on a Cipher after Zero.
+	ErrZeroed = errors.New("xaes: cipher has been zeroed")
 )
 
 type cachedGCM struct {
@@ -73,7 +76,7 @@ type sealEpoch struct {
 // master key. All mutable subkey-cache and nonce-epoch state is scoped to the
 // Cipher value (zero mutable package-level globals).
 type Cipher struct {
-	cipherBackend
+	backend    atomic.Pointer[cipherBackend]
 	randReader io.Reader
 
 	sealMu    sync.Mutex
@@ -98,11 +101,21 @@ func newWithRand(key []byte, rr io.Reader) (*Cipher, error) {
 	defer clear(keyCopy[:])
 
 	c := &Cipher{randReader: rr}
-	c.initBackend(&keyCopy)
+	b := &cipherBackend{}
+	b.initBackend(&keyCopy)
+	c.backend.Store(b)
 	if err := c.rotateSealEpoch(nil); err != nil {
 		return nil, err
 	}
 	return c, nil
+}
+
+func (c *Cipher) deriveSubkey(n1 [12]byte) [KeySize]byte {
+	return c.backend.Load().deriveSubkey(n1)
+}
+
+func (c *Cipher) newGCM(n1 [12]byte) cipher.AEAD {
+	return c.backend.Load().newGCM(n1)
 }
 
 func doubleBlockGF128(l [16]byte) [16]byte {
@@ -124,20 +137,21 @@ func deriveK1FromBlock(block cipher.Block) [16]byte {
 }
 
 func deriveSubkeyScalar(block cipher.Block, k1 [16]byte, n1 [12]byte) [KeySize]byte {
-	var m1, m2 [16]byte
-	m1[1] = 0x01
-	m1[2] = 'X'
-	copy(m1[4:16], n1[:])
-	m2[1] = 0x02
-	m2[2] = 'X'
-	copy(m2[4:16], n1[:])
+	var buf [64]byte // [0:16]=m1, [16:32]=m2, [32:64]=kx
+	buf[1] = 0x01
+	buf[2] = 'X'
+	copy(buf[4:16], n1[:])
+	buf[16+1] = 0x02
+	buf[16+2] = 'X'
+	copy(buf[16+4:16+16], n1[:])
 	for i := 0; i < 16; i++ {
-		m1[i] ^= k1[i]
-		m2[i] ^= k1[i]
+		buf[i] ^= k1[i]
+		buf[16+i] ^= k1[i]
 	}
-	var kx [KeySize]byte
-	block.Encrypt(kx[:], m1[:])
-	block.Encrypt(kx[16:], m2[:])
+	block.Encrypt(buf[32:48], buf[0:16])
+	block.Encrypt(buf[48:64], buf[16:32])
+	kx := [KeySize]byte(buf[32:64])
+	clear(buf[:])
 	return kx
 }
 
@@ -165,6 +179,14 @@ func newStdlibGCM(kx *[KeySize]byte) cipher.AEAD {
 	return &stdlibAEAD{AEAD: gcm}
 }
 
+func newStdlibOneShotGCM(block cipher.Block, k1 [16]byte, n1 [12]byte) cipher.AEAD {
+	kx := deriveSubkeyScalar(block, k1, n1)
+	sub, _ := aes.NewCipher(kx[:])
+	clear(kx[:])
+	gcm, _ := cipher.NewGCM(sub)
+	return gcm
+}
+
 func openSlotProbes(n1 [12]byte) [4]uint32 {
 	w0 := binary.LittleEndian.Uint32(n1[0:4])
 	w1 := binary.LittleEndian.Uint32(n1[4:8])
@@ -183,20 +205,34 @@ func openSlotProbes(n1 [12]byte) [4]uint32 {
 }
 
 func (c *Cipher) cacheGCM(prefix [12]byte, aead cipher.AEAD) {
+	c.sealMu.Lock()
+	defer c.sealMu.Unlock()
+	c.cacheGCMLocked(prefix, aead)
+}
+
+func (c *Cipher) cacheGCMLocked(prefix [12]byte, aead cipher.AEAD) {
+	if c.backend.Load() == nil {
+		return
+	}
 	slots := openSlotProbes(prefix)
 	entry := &cachedGCM{n1: prefix, aead: aead}
+	target := slots[prefix[0]&3]
 	for _, s := range slots {
 		if c.openCache[s].Load() == nil {
-			c.openCache[s].Store(entry)
-			return
+			target = s
+			break
 		}
 	}
-	c.openCache[slots[prefix[0]&3]].Store(entry)
+	c.openCache[target].Store(entry)
 }
 
 func (c *Cipher) rotateSealEpoch(prev *sealEpoch) error {
 	c.sealMu.Lock()
 	defer c.sealMu.Unlock()
+	b := c.backend.Load()
+	if b == nil {
+		return ErrZeroed
+	}
 	if cur := c.sealCur.Load(); cur != prev {
 		return nil
 	}
@@ -207,10 +243,26 @@ func (c *Cipher) rotateSealEpoch(prev *sealEpoch) error {
 	ep := &sealEpoch{}
 	copy(ep.n1[:], rnd[0:12])
 	copy(ep.fixed[:], rnd[12:16])
-	ep.aead = c.newGCM(ep.n1)
+	ep.aead = b.newGCM(ep.n1)
 	c.sealCur.Store(ep)
-	c.cacheGCM(ep.n1, ep.aead)
+	c.cacheGCMLocked(ep.n1, ep.aead)
 	return nil
+}
+
+// Zero permanently disables c, atomically detaching its master key schedule,
+// active nonce-epoch sealer, and all 256 cached subkey schedules so c retains
+// no references to key material. Zero is idempotent and safe for concurrent
+// use with all Cipher methods: subsequent calls to Open, OpenOneShot,
+// OpenSuffixNonce, NextNonce, and SealAppendNonce return ErrZeroed, and
+// subsequent calls to SealWithNonce and SealOneShot panic.
+func (c *Cipher) Zero() {
+	c.sealMu.Lock()
+	defer c.sealMu.Unlock()
+	c.sealCur.Store(nil)
+	c.backend.Store(nil)
+	for i := range c.openCache {
+		c.openCache[i].Store(nil)
+	}
 }
 
 // NextNonce mints a fresh, collision-free 192-bit XAES-256-GCM nonce into *dst
@@ -219,9 +271,13 @@ func (c *Cipher) rotateSealEpoch(prev *sealEpoch) error {
 // automatically after 2^32 invocations) and returns the pre-expanded AES-GCM
 // instance for N1 so callers with custom wire layouts can invoke
 // aead.Seal(dst, nonce[12:24], plaintext, aad) with zero allocations.
+// It returns ErrZeroed if c has been zeroed.
 func (c *Cipher) NextNonce(dst *[NonceSize]byte) (cipher.AEAD, error) {
 	for {
 		ep := c.sealCur.Load()
+		if ep == nil {
+			return nil, ErrZeroed
+		}
 		seq := ep.seq.Add(1)
 		if seq <= 1<<32 {
 			copy(dst[0:12], ep.n1[:])
@@ -236,13 +292,17 @@ func (c *Cipher) NextNonce(dst *[NonceSize]byte) (cipher.AEAD, error) {
 }
 
 func (c *Cipher) gcmForPrefix(prefix [12]byte) cipher.AEAD {
+	return c.gcmForPrefixWithBackend(c.backend.Load(), prefix)
+}
+
+func (c *Cipher) gcmForPrefixWithBackend(b *cipherBackend, prefix [12]byte) cipher.AEAD {
 	slots := openSlotProbes(prefix)
 	for _, s := range slots {
 		if cur := c.openCache[s].Load(); cur != nil && cur.n1 == prefix {
 			return cur.aead
 		}
 	}
-	aead := c.newGCM(prefix)
+	aead := b.newGCM(prefix)
 	c.cacheGCM(prefix, aead)
 	return aead
 }
@@ -250,31 +310,77 @@ func (c *Cipher) gcmForPrefix(prefix [12]byte) cipher.AEAD {
 // SealWithNonce encrypts and authenticates plaintext with an explicit 24-byte
 // nonce per C2SP XAES-256-GCM, appending ciphertext || tag[16] to dst and
 // returning the updated slice. Like cipher.AEAD.Seal, SealWithNonce panics if
-// len(nonce) != NonceSize. To reuse plaintext's storage for the encrypted
-// output, pass plaintext[:0] as dst; otherwise dst's remaining capacity must
-// not overlap plaintext.
+// len(nonce) != NonceSize or if c has been zeroed. To reuse plaintext's storage
+// for the encrypted output, pass plaintext[:0] as dst; otherwise dst's
+// remaining capacity must not overlap plaintext.
 func (c *Cipher) SealWithNonce(dst, nonce, plaintext, additionalData []byte) []byte {
+	b := c.backend.Load()
+	if b == nil {
+		panic("xaes: cipher has been zeroed")
+	}
 	if len(nonce) != NonceSize {
 		panic("xaes: incorrect nonce length given to SealWithNonce")
 	}
-	gcm := c.gcmForPrefix([12]byte(nonce))
+	gcm := c.gcmForPrefixWithBackend(b, [12]byte(nonce))
 	return gcm.Seal(dst, nonce[12:24], plaintext, additionalData)
 }
 
 // Open authenticates and decrypts ciphertext (carrying a trailing 16-byte GCM
 // tag) using the 24-byte XAES-256-GCM nonce and additionalData, appending the
-// plaintext to dst. It returns ErrInvalidNonceSize if len(nonce) != NonceSize
-// and ErrOpen if authentication fails.
+// plaintext to dst. It returns ErrZeroed if c has been zeroed,
+// ErrInvalidNonceSize if len(nonce) != NonceSize, and ErrOpen if authentication
+// fails.
 func (c *Cipher) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
+	b := c.backend.Load()
+	if b == nil {
+		return nil, ErrZeroed
+	}
 	if len(nonce) != NonceSize {
 		return nil, ErrInvalidNonceSize
 	}
-	gcm := c.gcmForPrefix([12]byte(nonce))
+	gcm := c.gcmForPrefixWithBackend(b, [12]byte(nonce))
 	out, err := gcm.Open(dst, nonce[12:24], ciphertext, additionalData)
 	if err != nil {
 		return nil, ErrOpen
 	}
 	return out, nil
+}
+
+// SealOneShot encrypts and authenticates plaintext with an explicit 24-byte
+// nonce per C2SP XAES-256-GCM, appending ciphertext || tag[16] to dst and
+// returning the updated slice without reading or populating the subkey cache.
+// Like SealWithNonce, SealOneShot panics if c has been zeroed, if
+// len(nonce) != NonceSize, or if dst's remaining capacity invalidly overlaps
+// plaintext or additionalData.
+//
+// SealOneShot is intended for single-use-nonce payloads (such as large stream
+// frames with random 192-bit nonces) whose 96-bit N1 prefix will not repeat and
+// would otherwise evict reusable entries from the subkey cache.
+func (c *Cipher) SealOneShot(dst, nonce, plaintext, additionalData []byte) []byte {
+	b := c.backend.Load()
+	if b == nil {
+		panic("xaes: cipher has been zeroed")
+	}
+	if len(nonce) != NonceSize {
+		panic("xaes: incorrect nonce length given to SealOneShot")
+	}
+	return b.sealOneShot(dst, (*[NonceSize]byte)(nonce), plaintext, additionalData)
+}
+
+// OpenOneShot authenticates and decrypts ciphertext (carrying a trailing
+// 16-byte GCM tag) using the 24-byte XAES-256-GCM nonce and additionalData,
+// appending the plaintext to dst without reading or populating the subkey
+// cache. It returns ErrZeroed if c has been zeroed, ErrInvalidNonceSize if
+// len(nonce) != NonceSize, and ErrOpen if authentication fails.
+func (c *Cipher) OpenOneShot(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
+	b := c.backend.Load()
+	if b == nil {
+		return nil, ErrZeroed
+	}
+	if len(nonce) != NonceSize {
+		return nil, ErrInvalidNonceSize
+	}
+	return b.openOneShot(dst, (*[NonceSize]byte)(nonce), ciphertext, additionalData)
 }
 
 // SealAppendNonce mints a fresh 24-byte nonce via NextNonce, seals plaintext
@@ -283,8 +389,12 @@ func (c *Cipher) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, er
 // 24-byte nonce buffer across the cipher.AEAD interface call; passing nil is
 // valid and allocates temporary scratch if needed. When cap(dst)-len(dst) >=
 // len(plaintext)+Overhead and plaintext aliases dst[len(dst):], encryption
-// executes in place with zero allocations.
+// executes in place with zero allocations. Returns ErrZeroed if c has been
+// zeroed.
 func (c *Cipher) SealAppendNonce(dst, plaintext, additionalData []byte, nonceScratch *[NonceSize]byte) ([]byte, error) {
+	if c.sealCur.Load() == nil {
+		return nil, ErrZeroed
+	}
 	ns := nonceScratch
 	if ns == nil {
 		ns = new([NonceSize]byte)
@@ -307,8 +417,12 @@ func (c *Cipher) SealAppendNonce(dst, plaintext, additionalData []byte, nonceScr
 // OpenSuffixNonce authenticates and decrypts sealed (formatted as
 // ciphertext || tag[16] || nonce[24]) with additionalData and appends the
 // plaintext onto dst. Passing dst = sealed[:0] decrypts in place with zero
-// allocations. Returns ErrOpen on truncated input or authentication failure.
+// allocations. Returns ErrZeroed if c has been zeroed, or ErrOpen on truncated
+// input or authentication failure.
 func (c *Cipher) OpenSuffixNonce(dst, sealed, additionalData []byte) ([]byte, error) {
+	if c.backend.Load() == nil {
+		return nil, ErrZeroed
+	}
 	if len(sealed) < Overhead {
 		return nil, ErrOpen
 	}

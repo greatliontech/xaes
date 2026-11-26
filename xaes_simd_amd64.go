@@ -3,6 +3,7 @@
 package xaes
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/subtle"
@@ -152,6 +153,80 @@ func (b *cipherBackend) newGCM(n1 [12]byte) cipher.AEAD {
 		kx := deriveSubkeyScalar(b.block, b.k1, n1)
 		return newStdlibGCM(&kx)
 	}
+}
+
+// sealOneShotScalar and openOneShotScalar clone slice inputs before invoking
+// cipher.AEAD interface methods so Go's parameter escape summary never marks
+// dst, nonce, plaintext/ciphertext, or additionalData as heap-escaping on
+// (*Cipher).SealOneShot / (*Cipher).OpenOneShot for tierAVX2 and tierAVX512.
+func sealOneShotScalar(block cipher.Block, k1 [16]byte, out []byte, nonce *[NonceSize]byte, plaintext, additionalData []byte) {
+	gcm := newStdlibOneShotGCM(block, k1, [12]byte(nonce[:12]))
+	var n2 [gcmNonceSize]byte
+	copy(n2[:], nonce[12:24])
+	ct := gcm.Seal(nil, n2[:], bytes.Clone(plaintext), bytes.Clone(additionalData))
+	copy(out, ct)
+}
+
+func openOneShotScalar(block cipher.Block, k1 [16]byte, out []byte, nonce *[NonceSize]byte, ciphertext, additionalData []byte) error {
+	gcm := newStdlibOneShotGCM(block, k1, [12]byte(nonce[:12]))
+	var n2 [gcmNonceSize]byte
+	copy(n2[:], nonce[12:24])
+	plain, err := gcm.Open(nil, n2[:], bytes.Clone(ciphertext), bytes.Clone(additionalData))
+	if err != nil {
+		return ErrOpen
+	}
+	copy(out, plain)
+	clear(plain)
+	return nil
+}
+
+func (b *cipherBackend) sealOneShot(dst []byte, nonce *[NonceSize]byte, plaintext, additionalData []byte) []byte {
+	checkGCMPlaintextSize(len(plaintext))
+	ret, out := sliceForAppend(dst, len(plaintext)+TagSize)
+	if inexactOverlap(out, plaintext) {
+		panic("xaes: invalid buffer overlap")
+	}
+	if anyOverlap(out, additionalData) {
+		panic("xaes: invalid buffer overlap")
+	}
+	switch b.tier {
+	case tierAVX512:
+		sealOneShot512(&b.masterRK, &b.k1, out[:len(plaintext)], (*[TagSize]byte)(out[len(plaintext):]), nonce, plaintext, additionalData)
+	case tierAVX2:
+		sealOneShot256(&b.masterRK, &b.k1, out[:len(plaintext)], (*[TagSize]byte)(out[len(plaintext):]), nonce, plaintext, additionalData)
+	default:
+		sealOneShotScalar(b.block, b.k1, out, nonce, plaintext, additionalData)
+	}
+	return ret
+}
+
+func (b *cipherBackend) openOneShot(dst []byte, nonce *[NonceSize]byte, ciphertext, additionalData []byte) ([]byte, error) {
+	if !validGCMCiphertextSize(len(ciphertext)) {
+		return nil, ErrOpen
+	}
+	plainLen := len(ciphertext) - TagSize
+	checkOpenOverlap(dst, ciphertext, additionalData, plainLen)
+	ret, out := sliceForAppend(dst, plainLen)
+	if b.tier == tierScalar {
+		if err := openOneShotScalar(b.block, b.k1, out, nonce, ciphertext, additionalData); err != nil {
+			clear(out)
+			return nil, err
+		}
+		return ret, nil
+	}
+	ctBody := ciphertext[:plainLen]
+	tag := ciphertext[plainLen:]
+	var expectedTag [TagSize]byte
+	if b.tier == tierAVX512 {
+		openOneShot512(&b.masterRK, &b.k1, out, &expectedTag, nonce, ctBody, additionalData)
+	} else {
+		openOneShot256(&b.masterRK, &b.k1, out, &expectedTag, nonce, ctBody, additionalData)
+	}
+	if subtle.ConstantTimeCompare(expectedTag[:], tag) != 1 {
+		clear(out)
+		return nil, ErrOpen
+	}
+	return ret, nil
 }
 
 func anyOverlap(x, y []byte) bool {
@@ -406,8 +481,7 @@ type vaesGCM256 struct {
 }
 
 //go:noinline
-func newVAESGCM256(kx *[KeySize]byte) *vaesGCM256 {
-	g := &vaesGCM256{}
+func initVAESGCM256(g *vaesGCM256, kx *[KeySize]byte) {
 	expandKey256VAES(kx, &g.rk128)
 	for r := 0; r < 15; r++ {
 		copy(g.rk256[r][0:4], g.rk128[r][:])
@@ -421,7 +495,43 @@ func newVAESGCM256(kx *[KeySize]byte) *vaesGCM256 {
 		copy(g.hPair[p][0:2], g.h128[hiIdx][:])
 		copy(g.hPair[p][2:4], g.h128[loIdx][:])
 	}
+}
+
+//go:noinline
+func newVAESGCM256(kx *[KeySize]byte) *vaesGCM256 {
+	g := &vaesGCM256{}
+	initVAESGCM256(g, kx)
 	return g
+}
+
+//go:noinline
+func wipeOneShot256(g *vaesGCM256, kx *[KeySize]byte) {
+	*kx = [KeySize]byte{}
+	*g = vaesGCM256{}
+}
+
+//go:noinline
+func sealOneShot256(masterRK *[15][4]uint32, k1 *[16]byte, dst []byte, outTag *[TagSize]byte, nonce *[NonceSize]byte, plain, aad []byte) {
+	var kx [KeySize]byte
+	var g vaesGCM256
+	n2 := [gcmNonceSize]byte(nonce[12:24])
+	deriveSubkey256VAES(masterRK, k1, [12]byte(nonce[:12]), &kx)
+	initVAESGCM256(&g, &kx)
+	g.seal256(dst, outTag, &n2, plain, aad)
+	archsimd.ClearAVXUpperBits()
+	wipeOneShot256(&g, &kx)
+}
+
+//go:noinline
+func openOneShot256(masterRK *[15][4]uint32, k1 *[16]byte, dst []byte, outTag *[TagSize]byte, nonce *[NonceSize]byte, ct, aad []byte) {
+	var kx [KeySize]byte
+	var g vaesGCM256
+	n2 := [gcmNonceSize]byte(nonce[12:24])
+	deriveSubkey256VAES(masterRK, k1, [12]byte(nonce[:12]), &kx)
+	initVAESGCM256(&g, &kx)
+	g.open256(dst, outTag, &n2, ct, aad)
+	archsimd.ClearAVXUpperBits()
+	wipeOneShot256(&g, &kx)
 }
 
 func (g *vaesGCM256) NonceSize() int { return gcmNonceSize }
@@ -439,7 +549,8 @@ func (g *vaesGCM256) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 	if anyOverlap(out, additionalData) {
 		panic("xaes: invalid buffer overlap")
 	}
-	g.seal256(out[:len(plaintext)], (*[TagSize]byte)(out[len(plaintext):]), (*[gcmNonceSize]byte)(nonce), plaintext, additionalData)
+	n2 := [gcmNonceSize]byte(nonce)
+	g.seal256(out[:len(plaintext)], (*[TagSize]byte)(out[len(plaintext):]), &n2, plaintext, additionalData)
 	archsimd.ClearAVXUpperBits()
 	return ret
 }
@@ -455,10 +566,11 @@ func (g *vaesGCM256) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte
 	checkOpenOverlap(dst, ciphertext, additionalData, plainLen)
 	ctBody := ciphertext[:plainLen]
 	tag := ciphertext[plainLen:]
+	n2 := [gcmNonceSize]byte(nonce)
 
 	ret, out := sliceForAppend(dst, plainLen)
 	var expectedTag [TagSize]byte
-	g.open256(out, &expectedTag, (*[gcmNonceSize]byte)(nonce), ctBody, additionalData)
+	g.open256(out, &expectedTag, &n2, ctBody, additionalData)
 	archsimd.ClearAVXUpperBits()
 
 	if subtle.ConstantTimeCompare(expectedTag[:], tag) != 1 {

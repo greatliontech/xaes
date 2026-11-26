@@ -66,7 +66,7 @@ func refXAES256GCMSeal(t testing.TB, key, nonce, plaintext, aad []byte) []byte {
 	return gcm.Seal(nil, nonce[12:24], plaintext, aad)
 }
 
-func runC2SPAccumulatedVector(t testing.TB, iterations int, makeCipher func(key []byte) *Cipher) [32]byte {
+func runC2SPAccumulatedVectorMode(t testing.TB, iterations int, oneShot bool, makeCipher func(key []byte) *Cipher) [32]byte {
 	t.Helper()
 	// Sanity-check C2SP RNG prefix on a separate SHAKE-128 instance.
 	checkRNG := sha3.NewSHAKE128()
@@ -114,14 +114,22 @@ func runC2SPAccumulatedVector(t testing.TB, iterations int, makeCipher func(key 
 		}
 
 		c := makeCipher(key[:])
-		ctBuf = c.SealWithNonce(ctBuf[:0], nonce[:], plain, aad)
-		if _, err := acc.Write(ctBuf); err != nil {
-			t.Fatal(err)
-		}
 		var err error
-		decBuf, err = c.Open(decBuf[:0], nonce[:], ctBuf, aad)
+		if oneShot {
+			ctBuf = c.SealOneShot(ctBuf[:0], nonce[:], plain, aad)
+			if _, werr := acc.Write(ctBuf); werr != nil {
+				t.Fatal(werr)
+			}
+			decBuf, err = c.OpenOneShot(decBuf[:0], nonce[:], ctBuf, aad)
+		} else {
+			ctBuf = c.SealWithNonce(ctBuf[:0], nonce[:], plain, aad)
+			if _, werr := acc.Write(ctBuf); werr != nil {
+				t.Fatal(werr)
+			}
+			decBuf, err = c.Open(decBuf[:0], nonce[:], ctBuf, aad)
+		}
 		if err != nil || !bytes.Equal(decBuf, plain) {
-			t.Fatalf("iter %d (pLen=%d, aLen=%d): Open failed: %v", i, pLen, aLen, err)
+			t.Fatalf("iter %d (oneShot=%v, pLen=%d, aLen=%d): Open failed: %v", i, oneShot, pLen, aLen, err)
 		}
 	}
 
@@ -130,6 +138,11 @@ func runC2SPAccumulatedVector(t testing.TB, iterations int, makeCipher func(key 
 		t.Fatal(err)
 	}
 	return digest
+}
+
+func runC2SPAccumulatedVector(t testing.TB, iterations int, makeCipher func(key []byte) *Cipher) [32]byte {
+	t.Helper()
+	return runC2SPAccumulatedVectorMode(t, iterations, false, makeCipher)
 }
 
 // TestOfficialC2SPVectors verifies byte-for-byte conformance against all
@@ -143,8 +156,8 @@ func TestOfficialC2SPVectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantK1 := mustHex(t, "e531954aca063d5b8d9c47a47d4cc6f0")
-	if !bytes.Equal(c1.k1[:], wantK1) {
-		t.Fatalf("vector 1 K1 = %x, want %x", c1.k1, wantK1)
+	if gotK1 := c1.backend.Load().k1; !bytes.Equal(gotK1[:], wantK1) {
+		t.Fatalf("vector 1 K1 = %x, want %x", gotK1, wantK1)
 	}
 
 	nonce := []byte("ABCDEFGHIJKLMNOPQRSTUVWX")
@@ -160,9 +173,16 @@ func TestOfficialC2SPVectors(t *testing.T) {
 	if !bytes.Equal(gotCT1, wantCT1) {
 		t.Fatalf("vector 1 ciphertext = %x, want %x", gotCT1, wantCT1)
 	}
+	if gotOneShot1 := c1.SealOneShot(nil, nonce, plain, nil); !bytes.Equal(gotOneShot1, wantCT1) {
+		t.Fatalf("vector 1 SealOneShot = %x, want %x", gotOneShot1, wantCT1)
+	}
 	dec1, err := c1.Open(nil, nonce, gotCT1, nil)
 	if err != nil || !bytes.Equal(dec1, plain) {
 		t.Fatalf("vector 1 open = (%q, %v), want %q", dec1, err, plain)
+	}
+	decOneShot1, err := c1.OpenOneShot(nil, nonce, gotCT1, nil)
+	if err != nil || !bytes.Equal(decOneShot1, plain) {
+		t.Fatalf("vector 1 OpenOneShot = (%q, %v), want %q", decOneShot1, err, plain)
 	}
 
 	k2Key := bytes.Repeat([]byte{0x03}, KeySize)
@@ -176,27 +196,45 @@ func TestOfficialC2SPVectors(t *testing.T) {
 	if !bytes.Equal(gotCT2, wantCT2) {
 		t.Fatalf("vector 2 ciphertext = %x, want %x", gotCT2, wantCT2)
 	}
+	if gotOneShot2 := c2.SealOneShot(nil, nonce, plain, aad2); !bytes.Equal(gotOneShot2, wantCT2) {
+		t.Fatalf("vector 2 SealOneShot = %x, want %x", gotOneShot2, wantCT2)
+	}
 	dec2, err := c2.Open(nil, nonce, gotCT2, aad2)
 	if err != nil || !bytes.Equal(dec2, plain) {
 		t.Fatalf("vector 2 open = (%q, %v), want %q", dec2, err, plain)
 	}
+	decOneShot2, err := c2.OpenOneShot(nil, nonce, gotCT2, aad2)
+	if err != nil || !bytes.Equal(decOneShot2, plain) {
+		t.Fatalf("vector 2 OpenOneShot = (%q, %v), want %q", decOneShot2, err, plain)
+	}
 	if _, err := c2.Open(nil, nonce, gotCT2, []byte("wrong-aad")); !errors.Is(err, ErrOpen) {
 		t.Fatalf("wrong AAD err = %v, want ErrOpen", err)
+	}
+	if _, err := c2.OpenOneShot(nil, nonce, gotCT2, []byte("wrong-aad")); !errors.Is(err, ErrOpen) {
+		t.Fatalf("OpenOneShot wrong AAD err = %v, want ErrOpen", err)
 	}
 	if _, err := c1.Open(nil, nonce, gotCT2, aad2); !errors.Is(err, ErrOpen) {
 		t.Fatalf("wrong key err = %v, want ErrOpen", err)
 	}
+	if _, err := c1.OpenOneShot(nil, nonce, gotCT2, aad2); !errors.Is(err, ErrOpen) {
+		t.Fatalf("OpenOneShot wrong key err = %v, want ErrOpen", err)
+	}
 
-	gotAcc := runC2SPAccumulatedVector(t, 10_000, func(key []byte) *Cipher {
+	makeNew := func(key []byte) *Cipher {
 		c, cerr := New(key)
 		if cerr != nil {
 			t.Fatal(cerr)
 		}
 		return c
-	})
+	}
 	wantAcc := mustHex(t, "e6b9edf2df6cec60c8cbd864e2211b597fb69a529160cd040d56c0c210081939")
+	gotAcc := runC2SPAccumulatedVector(t, 10_000, makeNew)
 	if !bytes.Equal(gotAcc[:], wantAcc) {
 		t.Fatalf("10,000-iteration C2SP accumulated digest = %x, want %x", gotAcc, wantAcc)
+	}
+	gotAccOneShot := runC2SPAccumulatedVectorMode(t, 10_000, true, makeNew)
+	if !bytes.Equal(gotAccOneShot[:], wantAcc) {
+		t.Fatalf("10,000-iteration C2SP one-shot accumulated digest = %x, want %x", gotAccOneShot, wantAcc)
 	}
 }
 
@@ -876,6 +914,510 @@ func TestOpenCacheFourProbeBranchesAndConcurrency(t *testing.T) {
 	}
 }
 
+func TestOneShotCrossCompatCacheBypassAndValidation(t *testing.T) {
+	key := bytes.Repeat([]byte{0x6d}, KeySize)
+	c, err := New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	maxBuf := make([]byte, 65537)
+	for i := range maxBuf {
+		maxBuf[i] = byte(i*41 + 13)
+	}
+	aad := maxBuf[:73]
+
+	// 1. Cross-compatibility (SealWithNonce <-> OpenOneShot, SealOneShot <-> Open)
+	//    and zero openCache population across empty openCache.
+	for i := range c.openCache {
+		c.openCache[i].Store(nil)
+	}
+
+	sizes := []int{0, 1, 7, 8, 15, 16, 31, 32, 64, 127, 128, 129, 255, 256, 257, 513, 4096, 65536, 65537}
+	for idx, pLen := range sizes {
+		var nonce [NonceSize]byte
+		if _, rerr := rand.Read(nonce[:]); rerr != nil {
+			t.Fatal(rerr)
+		}
+		plain := maxBuf[:pLen]
+		want := refXAES256GCMSeal(t, key, nonce[:], plain, aad)
+
+		gotOneShot := c.SealOneShot(nil, nonce[:], plain, aad)
+		if !bytes.Equal(gotOneShot, want) {
+			t.Fatalf("idx=%d pLen=%d SealOneShot != reference oracle", idx, pLen)
+		}
+		decOneShot, oerr := c.OpenOneShot(nil, nonce[:], gotOneShot, aad)
+		if oerr != nil || !bytes.Equal(decOneShot, plain) {
+			t.Fatalf("idx=%d pLen=%d OpenOneShot round-trip failed: %v", idx, pLen, oerr)
+		}
+		for s := range c.openCache {
+			if c.openCache[s].Load() != nil {
+				t.Fatalf("idx=%d pLen=%d SealOneShot/OpenOneShot populated openCache[%d]", idx, pLen, s)
+			}
+		}
+
+		// Cross-check with cached SealWithNonce and Open on a separate Cipher so c's cache stays empty.
+		cCached, cerr := New(key)
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		decByOpen, oerr := cCached.Open(nil, nonce[:], gotOneShot, aad)
+		if oerr != nil || !bytes.Equal(decByOpen, plain) {
+			t.Fatalf("idx=%d pLen=%d SealOneShot -> Open failed: %v", idx, pLen, oerr)
+		}
+		ctCached := cCached.SealWithNonce(nil, nonce[:], plain, aad)
+		decByOneShot, oerr := c.OpenOneShot(nil, nonce[:], ctCached, aad)
+		if oerr != nil || !bytes.Equal(decByOneShot, plain) {
+			t.Fatalf("idx=%d pLen=%d SealWithNonce -> OpenOneShot failed: %v", idx, pLen, oerr)
+		}
+	}
+
+	// 2. Full 256-slot openCache non-eviction + poisoned cache-hit immunity proof:
+	//    even when all 256 slots hold sentinel entries and the target N1's probe
+	//    slots hold a wrong-key AEAD, SealOneShot and OpenOneShot neither evict
+	//    any slot nor read the poisoned AEAD.
+	cWrong, err := New(bytes.Repeat([]byte{0xfe}, KeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongAEAD := cWrong.newGCM([12]byte{0x99})
+	var before [openCacheSlots]*cachedGCM
+	for i := range c.openCache {
+		entry := &cachedGCM{n1: [12]byte{byte(i), 0xaa}, aead: wrongAEAD}
+		c.openCache[i].Store(entry)
+		before[i] = entry
+	}
+
+	var poisonNonce [NonceSize]byte
+	if _, err := rand.Read(poisonNonce[:]); err != nil {
+		t.Fatal(err)
+	}
+	poisonN1 := [12]byte(poisonNonce[:12])
+	poisonProbes := openSlotProbes(poisonN1)
+	poisonEntry := &cachedGCM{n1: poisonN1, aead: wrongAEAD}
+	c.openCache[poisonProbes[0]].Store(poisonEntry)
+	before[poisonProbes[0]] = poisonEntry
+
+	poisonPlain := maxBuf[:4096]
+	poisonCT := c.SealOneShot(nil, poisonNonce[:], poisonPlain, aad)
+	if !bytes.Equal(poisonCT, refXAES256GCMSeal(t, key, poisonNonce[:], poisonPlain, aad)) {
+		t.Fatal("SealOneShot read poisoned openCache entry instead of deriving subkey")
+	}
+	// Confirm cached Open hits the poisoned entry and fails, proving the poison is active.
+	if _, err := c.Open(nil, poisonNonce[:], poisonCT, aad); !errors.Is(err, ErrOpen) {
+		t.Fatalf("expected poisoned Open to fail with ErrOpen, got %v", err)
+	}
+	// Confirm OpenOneShot ignores the poisoned entry and succeeds.
+	poisonDec, err := c.OpenOneShot(nil, poisonNonce[:], poisonCT, aad)
+	if err != nil || !bytes.Equal(poisonDec, poisonPlain) {
+		t.Fatalf("OpenOneShot failed under poisoned openCache: %v", err)
+	}
+
+	for iter := 0; iter < 256; iter++ {
+		var rn [NonceSize]byte
+		if _, rerr := rand.Read(rn[:]); rerr != nil {
+			t.Fatal(rerr)
+		}
+		ct := c.SealOneShot(nil, rn[:], maxBuf[:64], aad)
+		dec, oerr := c.OpenOneShot(nil, rn[:], ct, aad)
+		if oerr != nil || !bytes.Equal(dec, maxBuf[:64]) {
+			t.Fatalf("iter %d OpenOneShot failed: %v", iter, oerr)
+		}
+	}
+	for i := range c.openCache {
+		if c.openCache[i].Load() != before[i] {
+			t.Fatalf("SealOneShot/OpenOneShot modified openCache[%d]", i)
+		}
+	}
+
+	// 3. Nonce length validation, short ciphertext, tamper sensitivity, output zeroing, and overlap panics.
+	for nLen := 0; nLen <= 48; nLen++ {
+		if nLen == NonceSize {
+			continue
+		}
+		badNonce := make([]byte, nLen)
+		if _, err := c.OpenOneShot(nil, badNonce, make([]byte, TagSize), nil); !errors.Is(err, ErrInvalidNonceSize) {
+			t.Fatalf("OpenOneShot(nonceLen=%d) err = %v, want ErrInvalidNonceSize", nLen, err)
+		}
+		var panicVal any
+		func() {
+			defer func() { panicVal = recover() }()
+			_ = c.SealOneShot(nil, badNonce, []byte("x"), nil)
+		}()
+		if panicVal == nil || panicVal == "" {
+			t.Fatalf("SealOneShot(nonceLen=%d) panic = %v, want non-empty message", nLen, panicVal)
+		}
+	}
+	validNonce := make([]byte, NonceSize)
+	for sLen := 0; sLen < TagSize; sLen++ {
+		if _, err := c.OpenOneShot(nil, validNonce, make([]byte, sLen), nil); !errors.Is(err, ErrOpen) {
+			t.Fatalf("OpenOneShot(ctLen=%d) err = %v, want ErrOpen", sLen, err)
+		}
+	}
+
+	// In-place SealOneShot + failed-OpenOneShot output zeroing + overlap panics.
+	const hdrLen = 11
+	hdr := bytes.Repeat([]byte{0x5c}, hdrLen)
+	const bodyLen = 275
+	frame := make([]byte, hdrLen+bodyLen, hdrLen+bodyLen+TagSize)
+	copy(frame[:hdrLen], hdr)
+	copy(frame[hdrLen:], maxBuf[:bodyLen])
+	sealedFrame := c.SealOneShot(frame[:hdrLen], validNonce, frame[hdrLen:hdrLen+bodyLen], aad)
+
+	tamperedFrame := bytes.Clone(sealedFrame)
+	tamperedFrame[len(tamperedFrame)-1] ^= 0x01
+	if _, err := c.OpenOneShot(tamperedFrame[:hdrLen], validNonce, tamperedFrame[hdrLen:], aad); !errors.Is(err, ErrOpen) {
+		t.Fatalf("tampered in-place OpenOneShot err = %v, want ErrOpen", err)
+	}
+	if !bytes.Equal(tamperedFrame[:hdrLen], hdr) {
+		t.Fatal("tampered OpenOneShot clobbered dst header prefix")
+	}
+	for z := 0; z < bodyLen; z++ {
+		if tamperedFrame[hdrLen+z] != 0 {
+			t.Fatalf("tampered OpenOneShot left non-zero byte at offset %d", z)
+		}
+	}
+	cappedDst := bytes.Repeat([]byte{0xee}, 8)
+	if _, err := c.OpenOneShot(cappedDst[:4:4], validNonce, tamperedFrame[hdrLen:], aad); !errors.Is(err, ErrOpen) {
+		t.Fatalf("capped tampered OpenOneShot err = %v, want ErrOpen", err)
+	}
+	if !bytes.Equal(cappedDst, bytes.Repeat([]byte{0xee}, 8)) {
+		t.Fatal("failed OpenOneShot mutated capped dst backing array")
+	}
+
+	openedFrame, err := c.OpenOneShot(sealedFrame[:hdrLen], validNonce, sealedFrame[hdrLen:], aad)
+	if err != nil || !bytes.Equal(openedFrame[:hdrLen], hdr) || !bytes.Equal(openedFrame[hdrLen:], maxBuf[:bodyLen]) {
+		t.Fatalf("in-place OpenOneShot failed: %v", err)
+	}
+
+	overlapBuf := make([]byte, 96)
+	expectPanic := func(name string, fn func()) {
+		t.Helper()
+		var p any
+		func() {
+			defer func() { p = recover() }()
+			fn()
+		}()
+		if p == nil {
+			t.Fatalf("%s did not panic", name)
+		}
+	}
+	expectPanic("SealOneShot inexact overlap +1", func() {
+		_ = c.SealOneShot(overlapBuf[:0], validNonce, overlapBuf[1:33], nil)
+	})
+	expectPanic("SealOneShot inexact overlap -1", func() {
+		_ = c.SealOneShot(overlapBuf[1:1], validNonce, overlapBuf[0:32], nil)
+	})
+	expectPanic("SealOneShot AAD overlap", func() {
+		_ = c.SealOneShot(overlapBuf[:0], validNonce, overlapBuf[:16], overlapBuf[8:24])
+	})
+	sampleCT := c.SealOneShot(nil, validNonce, make([]byte, 32), nil)
+	copy(overlapBuf[1:], sampleCT)
+	expectPanic("OpenOneShot inexact overlap valid tag", func() {
+		_, _ = c.OpenOneShot(overlapBuf[:0], validNonce, overlapBuf[1:1+len(sampleCT)], nil)
+	})
+	overlapBuf[1+len(sampleCT)-1] ^= 0xff
+	expectPanic("OpenOneShot inexact overlap tampered tag", func() {
+		_, _ = c.OpenOneShot(overlapBuf[:0], validNonce, overlapBuf[1:1+len(sampleCT)], nil)
+	})
+	expectPanic("OpenOneShot AAD overlap", func() {
+		_, _ = c.OpenOneShot(overlapBuf[:0], validNonce, sampleCT, overlapBuf[8:24])
+	})
+
+	// dst-overlapping-nonce parity:
+	// (a) out and plain/ct in separate buffers while out overwrites nonce[0:24] across all sizes,
+	// (b) contiguous prefix-nonce wire frame nonce[24] || ct || tag[16] opened into frame[:0] for pLen <= 24.
+	for _, pLen := range []int{0, 16, 24, 129, 513} {
+		plain := bytes.Clone(maxBuf[:pLen])
+		wantCT := refXAES256GCMSeal(t, key, validNonce, plain, aad)
+
+		sealBuf := make([]byte, NonceSize, NonceSize+pLen+TagSize)
+		copy(sealBuf, validNonce)
+		gotOS := c.SealOneShot(sealBuf[:0], sealBuf[:NonceSize], plain, aad)
+		if !bytes.Equal(gotOS, wantCT) {
+			t.Fatalf("pLen=%d SealOneShot dst-overlapping-nonce corrupted output", pLen)
+		}
+
+		copy(sealBuf[:NonceSize], validNonce)
+		gotSWN := c.SealWithNonce(sealBuf[:0], sealBuf[:NonceSize], plain, aad)
+		if !bytes.Equal(gotSWN, wantCT) {
+			t.Fatalf("pLen=%d SealWithNonce dst-overlapping-nonce corrupted output", pLen)
+		}
+
+		openBuf := make([]byte, NonceSize, NonceSize+pLen)
+		copy(openBuf, validNonce)
+		openedOS, err := c.OpenOneShot(openBuf[:0], openBuf[:NonceSize], wantCT, aad)
+		if err != nil || !bytes.Equal(openedOS, plain) {
+			t.Fatalf("pLen=%d OpenOneShot dst-overlapping-nonce failed: %v", pLen, err)
+		}
+		copy(openBuf[:NonceSize], validNonce)
+		openedCached, err := c.Open(openBuf[:0], openBuf[:NonceSize], wantCT, aad)
+		if err != nil || !bytes.Equal(openedCached, plain) {
+			t.Fatalf("pLen=%d Open dst-overlapping-nonce failed: %v", pLen, err)
+		}
+
+		if pLen <= NonceSize {
+			prefixFrame := append(bytes.Clone(validNonce), wantCT...)
+			if dec, err := c.OpenOneShot(prefixFrame[:0], prefixFrame[:NonceSize], prefixFrame[NonceSize:], aad); err != nil || !bytes.Equal(dec, plain) {
+				t.Fatalf("pLen=%d OpenOneShot prefix-nonce frame failed: %v", pLen, err)
+			}
+			prefixFrame2 := append(bytes.Clone(validNonce), wantCT...)
+			if dec, err := c.Open(prefixFrame2[:0], prefixFrame2[:NonceSize], prefixFrame2[NonceSize:], aad); err != nil || !bytes.Equal(dec, plain) {
+				t.Fatalf("pLen=%d Open prefix-nonce frame failed: %v", pLen, err)
+			}
+		}
+	}
+}
+
+func TestZeroFailClosedIdempotenceAndConcurrentRace(t *testing.T) {
+	key := bytes.Repeat([]byte{0x4e}, KeySize)
+	c, err := New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nonce := make([]byte, NonceSize)
+	plain := []byte("payload-before-zero")
+	aad := []byte("aad")
+	ct := c.SealWithNonce(nil, nonce, plain, aad)
+	sealed, err := c.SealAppendNonce(nil, plain, aad, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Populate multiple openCache slots before Zero.
+	for i := 0; i < 32; i++ {
+		var n [NonceSize]byte
+		binary.LittleEndian.PutUint64(n[0:8], uint64(i+100))
+		_ = c.SealWithNonce(nil, n[:], plain, aad)
+	}
+	staleAEAD := c.newGCM([12]byte{0x77})
+
+	c.Zero()
+	c.Zero() // idempotent
+
+	// Direct post-Zero guards on cacheGCM and rotateSealEpoch must never repopulate state.
+	c.cacheGCM([12]byte{0x77}, staleAEAD)
+	if rerr := c.rotateSealEpoch(nil); !errors.Is(rerr, ErrZeroed) {
+		t.Fatalf("rotateSealEpoch after Zero = %v, want ErrZeroed", rerr)
+	}
+
+	assertZeroedState := func(target *Cipher, checkRefs bool) {
+		t.Helper()
+		if checkRefs {
+			if target.backend.Load() != nil {
+				t.Fatal("backend not cleared after Zero")
+			}
+			if target.sealCur.Load() != nil {
+				t.Fatal("sealCur not cleared after Zero")
+			}
+			for i := range target.openCache {
+				if target.openCache[i].Load() != nil {
+					t.Fatalf("openCache[%d] not nil after Zero", i)
+				}
+			}
+		}
+		var ns [NonceSize]byte
+		if _, zerr := target.NextNonce(&ns); !errors.Is(zerr, ErrZeroed) {
+			t.Fatalf("NextNonce after Zero = %v, want ErrZeroed", zerr)
+		}
+		if _, zerr := target.SealAppendNonce(nil, plain, aad, nil); !errors.Is(zerr, ErrZeroed) {
+			t.Fatalf("SealAppendNonce(nil scratch) after Zero = %v, want ErrZeroed", zerr)
+		}
+		if _, zerr := target.SealAppendNonce(nil, plain, aad, &ns); !errors.Is(zerr, ErrZeroed) {
+			t.Fatalf("SealAppendNonce(with scratch) after Zero = %v, want ErrZeroed", zerr)
+		}
+		if _, zerr := target.Open(nil, nonce, ct, aad); !errors.Is(zerr, ErrZeroed) {
+			t.Fatalf("Open after Zero = %v, want ErrZeroed", zerr)
+		}
+		if _, zerr := target.Open(nil, []byte("short"), ct, aad); !errors.Is(zerr, ErrZeroed) {
+			t.Fatalf("Open(short nonce) after Zero = %v, want ErrZeroed", zerr)
+		}
+		if _, zerr := target.OpenOneShot(nil, nonce, ct, aad); !errors.Is(zerr, ErrZeroed) {
+			t.Fatalf("OpenOneShot after Zero = %v, want ErrZeroed", zerr)
+		}
+		if _, zerr := target.OpenOneShot(nil, []byte("short"), ct, aad); !errors.Is(zerr, ErrZeroed) {
+			t.Fatalf("OpenOneShot(short nonce) after Zero = %v, want ErrZeroed", zerr)
+		}
+		if _, zerr := target.OpenSuffixNonce(nil, sealed, aad); !errors.Is(zerr, ErrZeroed) {
+			t.Fatalf("OpenSuffixNonce after Zero = %v, want ErrZeroed", zerr)
+		}
+		if _, zerr := target.OpenSuffixNonce(nil, []byte("short"), aad); !errors.Is(zerr, ErrZeroed) {
+			t.Fatalf("OpenSuffixNonce(short) after Zero = %v, want ErrZeroed", zerr)
+		}
+		for _, fn := range []struct {
+			name string
+			call func()
+		}{
+			{"SealWithNonce", func() { _ = target.SealWithNonce(nil, nonce, plain, aad) }},
+			{"SealWithNonce(short)", func() { _ = target.SealWithNonce(nil, []byte("x"), plain, aad) }},
+			{"SealOneShot", func() { _ = target.SealOneShot(nil, nonce, plain, aad) }},
+			{"SealOneShot(short)", func() { _ = target.SealOneShot(nil, []byte("x"), plain, aad) }},
+		} {
+			var p any
+			func() {
+				defer func() { p = recover() }()
+				fn.call()
+			}()
+			if p != ErrZeroed.Error() {
+				t.Fatalf("%s panic = %v, want %q", fn.name, p, ErrZeroed.Error())
+			}
+		}
+	}
+
+	assertZeroedState(c, true)
+	var uninit Cipher
+	assertZeroedState(&uninit, true)
+
+	// Concurrent -race hammer: race Zero() against cache-hitting Open, cache-missing
+	// Open across 512 prefixes, OpenOneShot, SealWithNonce, SealOneShot, SealAppendNonce,
+	// OpenSuffixNonce, and NextNonce across a 2^32 epoch rollover boundary.
+	for round := 0; round < 8; round++ {
+		cr, cerr := New(key)
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		// Position sealCur right before 2^32 so NextNonce workers simultaneously trigger rotateSealEpoch.
+		cr.sealCur.Load().seq.Store((1 << 32) - 4)
+
+		const streams = 128
+		nonces := make([][NonceSize]byte, streams)
+		cts := make([][]byte, streams)
+		for i := 0; i < streams; i++ {
+			binary.LittleEndian.PutUint64(nonces[i][0:8], uint64(round*1000+i+1))
+			binary.LittleEndian.PutUint32(nonces[i][8:12], uint32(i*13+1))
+			cts[i] = cr.SealOneShot(nil, nonces[i][:], plain, aad)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, 32)
+
+		// Readers: cache-miss Open + OpenOneShot + OpenSuffixNonce.
+		for w := 0; w < 6; w++ {
+			wg.Add(1)
+			go func(wid int) {
+				defer wg.Done()
+				<-start
+				var dst [64]byte
+				for i := 0; i < 64; i++ {
+					idx := (wid*19 + i) % streams
+					out, oerr := cr.Open(dst[:0], nonces[idx][:], cts[idx], aad)
+					if oerr != nil && !errors.Is(oerr, ErrZeroed) {
+						errCh <- oerr
+						return
+					}
+					if oerr == nil && !bytes.Equal(out, plain) {
+						errCh <- errors.New("concurrent Open corrupted plaintext")
+						return
+					}
+					outOS, oerr := cr.OpenOneShot(dst[:0], nonces[idx][:], cts[idx], aad)
+					if oerr != nil && !errors.Is(oerr, ErrZeroed) {
+						errCh <- oerr
+						return
+					}
+					if oerr == nil && !bytes.Equal(outOS, plain) {
+						errCh <- errors.New("concurrent OpenOneShot corrupted plaintext")
+						return
+					}
+					outSuf, oerr := cr.OpenSuffixNonce(dst[:0], sealed, aad)
+					if oerr != nil && !errors.Is(oerr, ErrZeroed) {
+						errCh <- oerr
+						return
+					}
+					if oerr == nil && !bytes.Equal(outSuf, plain) {
+						errCh <- errors.New("concurrent OpenSuffixNonce corrupted plaintext")
+						return
+					}
+				}
+			}(w)
+		}
+
+		// Writers: NextNonce (+ direct aead.Seal), SealAppendNonce, SealWithNonce, SealOneShot.
+		for w := 0; w < 6; w++ {
+			wg.Add(1)
+			go func(wid int) {
+				defer wg.Done()
+				<-start
+				var ns [NonceSize]byte
+				var dst [128]byte
+				for i := 0; i < 64; i++ {
+					aead, nerr := cr.NextNonce(&ns)
+					if nerr != nil && !errors.Is(nerr, ErrZeroed) {
+						errCh <- nerr
+						return
+					}
+					if nerr == nil {
+						got := aead.Seal(dst[:0], ns[12:24], plain, aad)
+						if !bytes.Equal(got, refXAES256GCMSeal(t, key, ns[:], plain, aad)) {
+							errCh <- errors.New("concurrent NextNonce+Seal mismatch")
+							return
+						}
+					}
+					if _, serr := cr.SealAppendNonce(dst[:0], plain, aad, &ns); serr != nil && !errors.Is(serr, ErrZeroed) {
+						errCh <- serr
+						return
+					}
+					idx := (wid*13 + i) % streams
+					func() {
+						defer func() {
+							if p := recover(); p != nil && p != ErrZeroed.Error() {
+								errCh <- errors.New("unexpected panic in SealWithNonce")
+							}
+						}()
+						_ = cr.SealWithNonce(dst[:0], nonces[idx][:], plain, aad)
+					}()
+					func() {
+						defer func() {
+							if p := recover(); p != nil && p != ErrZeroed.Error() {
+								errCh <- errors.New("unexpected panic in SealOneShot")
+							}
+						}()
+						_ = cr.SealOneShot(dst[:0], nonces[idx][:], plain, aad)
+					}()
+				}
+			}(w)
+		}
+
+		// Concurrent Zero callers firing mid-flight and immediately verifying
+		// zero retained references while reader/writer goroutines are still active.
+		for z := 0; z < 3; z++ {
+			wg.Add(1)
+			go func(zid int) {
+				defer wg.Done()
+				<-start
+				for spin := 0; spin < zid*16; spin++ {
+					_ = cr.backend.Load()
+				}
+				cr.Zero()
+				if cr.backend.Load() != nil {
+					errCh <- errors.New("backend non-nil immediately after Zero")
+					return
+				}
+				if cr.sealCur.Load() != nil {
+					errCh <- errors.New("sealCur non-nil immediately after Zero")
+					return
+				}
+				for s := range cr.openCache {
+					if cr.openCache[s].Load() != nil {
+						errCh <- errors.New("openCache slot non-nil immediately after Zero")
+						return
+					}
+				}
+			}(z)
+		}
+
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for gerr := range errCh {
+			t.Fatal(gerr)
+		}
+
+		// Once all in-flight callers and Zero() have completed, zero references may remain.
+		assertZeroedState(cr, true)
+	}
+}
+
 func FuzzXAESDifferentialAndUntrustedOpen(f *testing.F) {
 	f.Add(bytes.Repeat([]byte{0x01}, KeySize), []byte("ABCDEFGHIJKLMNOPQRSTUVWX"), []byte("XAES-256-GCM"), []byte{}, []byte{})
 	f.Add(bytes.Repeat([]byte{0x03}, KeySize), []byte("ABCDEFGHIJKLMNOPQRSTUVWX"), []byte("XAES-256-GCM"), []byte("c2sp.org/XAES-256-GCM"), []byte{1, 2, 3})
@@ -902,10 +1444,22 @@ func FuzzXAESDifferentialAndUntrustedOpen(f *testing.F) {
 			t.Fatalf("Open round-trip failed: (%x, %v), want %x", gotPlain, err, plain)
 		}
 
+		gotOneShotCT := c.SealOneShot(nil, nonce[:], plain, aad)
+		if !bytes.Equal(gotOneShotCT, wantCT) {
+			t.Fatalf("SealOneShot != reference oracle:\ngot:  %x\nwant: %x", gotOneShotCT, wantCT)
+		}
+		gotOneShotPlain, err := c.OpenOneShot(nil, nonce[:], gotOneShotCT, aad)
+		if err != nil || !bytes.Equal(gotOneShotPlain, plain) {
+			t.Fatalf("OpenOneShot round-trip failed: (%x, %v), want %x", gotOneShotPlain, err, plain)
+		}
+
 		tamperedCT := bytes.Clone(gotCT)
 		tamperedCT[len(tamperedCT)-1] ^= 0x01
 		if _, err := c.Open(nil, nonce[:], tamperedCT, aad); !errors.Is(err, ErrOpen) {
 			t.Fatalf("tampered tag accepted: %v", err)
+		}
+		if _, err := c.OpenOneShot(nil, nonce[:], tamperedCT, aad); !errors.Is(err, ErrOpen) {
+			t.Fatalf("OpenOneShot tampered tag accepted: %v", err)
 		}
 		tamperedNonce := nonce
 		tamperedNonce[0] ^= 0x80
@@ -932,6 +1486,7 @@ func FuzzXAESDifferentialAndUntrustedOpen(f *testing.F) {
 		}
 
 		_, _ = c.Open(nil, nonce[:], untrusted, aad)
+		_, _ = c.OpenOneShot(nil, nonce[:], untrusted, aad)
 		_, _ = c.OpenSuffixNonce(nil, untrusted, aad)
 	})
 }

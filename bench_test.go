@@ -247,7 +247,7 @@ func BenchmarkOpenMultiPrefix(b *testing.B) {
 
 // BenchmarkParallelScaling verifies lock-free multi-core throughput for
 // concurrent SealAppendNonce (atomic sealEpoch counter) and concurrent
-// multi-prefix Open (64-slot atomic.Pointer openCache).
+// multi-prefix Open (256-slot atomic.Pointer openCache).
 //
 //gofresh:pure
 func BenchmarkParallelScaling(b *testing.B) {
@@ -301,5 +301,61 @@ func BenchmarkParallelScaling(b *testing.B) {
 				}
 			})
 		})
+	}
+}
+
+// BenchmarkSealOneShot benchmarks cache-bypassing one-shot encryption of 64 KiB
+// payloads under unique N1 prefixes on every invocation.
+//
+//gofresh:pure
+func BenchmarkSealOneShot(b *testing.B) {
+	c, err := New(bytes.Repeat([]byte{0x42}, KeySize))
+	if err != nil {
+		b.Fatal(err)
+	}
+	const payloadSize = 64 << 10
+	aad := make([]byte, 36)
+	plain := make([]byte, payloadSize)
+	dst := make([]byte, 0, payloadSize+TagSize)
+	var nonce [NonceSize]byte
+	b.SetBytes(payloadSize)
+	b.ReportAllocs()
+	for i := uint64(1); b.Loop(); i++ {
+		binary.LittleEndian.PutUint64(nonce[0:8], i*0x9e3779b97f4a7c15)
+		binary.LittleEndian.PutUint32(nonce[8:12], uint32(i))
+		binary.LittleEndian.PutUint64(nonce[16:24], i)
+		dst = c.SealOneShot(dst[:0], nonce[:], plain, aad)
+	}
+}
+
+// BenchmarkOpenOneShot benchmarks cache-bypassing one-shot authenticated
+// decryption of 64 KiB payloads under unique N1 prefixes.
+//
+//gofresh:pure
+func BenchmarkOpenOneShot(b *testing.B) {
+	c, err := New(bytes.Repeat([]byte{0x42}, KeySize))
+	if err != nil {
+		b.Fatal(err)
+	}
+	const ring = 8
+	const payloadSize = 64 << 10
+	aad := make([]byte, 36)
+	plain := make([]byte, payloadSize)
+	nonces := make([][NonceSize]byte, ring)
+	cts := make([][]byte, ring)
+	for i := 0; i < ring; i++ {
+		binary.LittleEndian.PutUint64(nonces[i][0:8], uint64(i+1)*0x9e3779b97f4a7c15)
+		binary.LittleEndian.PutUint32(nonces[i][8:12], uint32(i+1))
+		binary.LittleEndian.PutUint64(nonces[i][16:24], 1)
+		cts[i] = c.SealOneShot(nil, nonces[i][:], plain, aad)
+	}
+	dst := make([]byte, 0, payloadSize)
+	b.SetBytes(payloadSize)
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		idx := i & (ring - 1)
+		if _, err := c.OpenOneShot(dst[:0], nonces[idx][:], cts[idx], aad); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
