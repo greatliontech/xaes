@@ -1,22 +1,117 @@
 # xaes
 
-`github.com/greatliontech/xaes` implements [C2SP XAES-256-GCM](https://c2sp.org/XAES-256-GCM) extended-nonce authenticated encryption in pure Go with zero external dependencies.
+[![Go Reference](https://pkg.go.dev/badge/github.com/greatliontech/xaes.svg)](https://pkg.go.dev/github.com/greatliontech/xaes)
+[![CI](https://github.com/greatliontech/xaes/actions/workflows/ci.yaml/badge.svg)](https://github.com/greatliontech/xaes/actions/workflows/ci.yaml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+`xaes` is a pure-Go, zero-dependency implementation of [C2SP XAES-256-GCM](https://c2sp.org/XAES-256-GCM) extended-nonce authenticated encryption (`256`-bit key, `192`-bit nonce, `128`-bit tag).
+
+Requires Go `1.27` or newer.
 
 ## Features
 
-- **C2SP XAES-256-GCM Conformance:** Constant-time AES-256 CMAC `K1` subkey derivation (`GF(2^128)` `0x87` reduction) and per-96-bit-prefix `KX` derivation (`M1 || M2`), verified against all official C2SP vectors including the 10,000-iteration SHAKE-128 accumulated randomized vector.
-- **Amortized Nonce-Epoch Sealer (`NextNonce`, `SealAppendNonce`):** Mints collision-free 192-bit nonces (`N1[12] || fixed[4] || seq_le64[8]`) for up to `2^32` invocations per CSPRNG epoch before rotating `(N1, fixed)` automatically, amortizing subkey derivation and GCM key schedule setup across `2^32` seals.
-- **Lock-Free Multi-Stream Subkey Cache (`Open`, `OpenSuffixNonce`, `SealWithNonce`):** 256-slot 4-probe `atomic.Pointer` cache scoped per `Cipher` instance (zero mutable package-level globals), sustaining zero-allocation multi-file/multi-segment reads across over a hundred concurrent active prefixes.
-- **Cache-Bypassing One-Shot Operations (`SealOneShot`, `OpenOneShot`):** Encrypts and decrypts single-use-nonce payloads (such as large stream frames with random 192-bit nonces) without reading or polluting the 256-slot subkey cache, expanding and wiping ephemeral stack-resident GCM schedules with `0 allocs/op` on `GOEXPERIMENT=simd && amd64`.
-- **Fail-Closed Lifecycle Teardown (`Zero`, `ErrZeroed`):** Concurrency-safe, idempotent `(*Cipher).Zero()` atomically detaches the master key schedule, active nonce-epoch sealer, and all 256 cached subkey schedules without read-path lock contention; subsequent calls fail closed with `ErrZeroed` (or panic on `SealWithNonce` / `SealOneShot`).
-- **Optional `GOEXPERIMENT=simd` Acceleration (`amd64`):**
-  - Default build (`!goexperiment.simd || !amd64`): standard-library `crypto/aes` + `crypto/cipher` kernel.
-  - `GOEXPERIMENT=simd` on `amd64`: runtime-dispatched three-tier backend:
-    1. **512-bit AVX-512 (`VAES` + `VPCLMULQDQ`)** — single-pass 16-block (`256 B`) 4x-ZMM stitched CTR + 16-way aggregated GHASH (e.g. AMD Zen 4 / Zen 5).
-    2. **256-bit AVX2 (`VAES` + `VPCLMULQDQ`)** — single-pass 8-block (`128 B`) 4x-YMM stitched CTR + 8-way aggregated GHASH with zero AVX-512/ZMM/EVEX or legacy non-VEX SSE instructions (e.g. Intel Lunar Lake / Arrow Lake / Alder Lake).
-    3. **Scalar/AES-NI fallback** — automatic fallback to Go's standard library on CPUs without `VAES`/`VPCLMULQDQ` or under `GODEBUG=simd=0`.
-  - Every SIMD entry point executes `VZEROUPPER` (`archsimd.ClearAVXUpperBits()`) before returning to callers.
+- **C2SP XAES-256-GCM conformance:** Constant-time AES-256 CMAC `K1` derivation (`GF(2^128)` `0x87` reduction) and per-96-bit-prefix `KX` derivation, verified against the official C2SP test vectors, including the 10,000-iteration SHAKE-128 accumulated vector.
+- **Amortized nonce-epoch sealer (`SealAppendNonce`, `NextNonce`):** Generates collision-free 192-bit nonces (`N1[12] || fixed[4] || seq_le64[8]`) for up to `2^32` seals per CSPRNG epoch before rotating `(N1, fixed)` automatically, amortizing subkey derivation and GCM key-schedule setup across an entire epoch.
+- **Lock-free multi-stream subkey cache (`Open`, `OpenSuffixNonce`, `SealWithNonce`):** A 256-slot 4-probe `atomic.Pointer` cache scoped to each `*Cipher` (zero mutable package-level globals) keeps repeated reads across many concurrent streams allocation-free.
+- **Cache-bypassing one-shot operations (`SealOneShot`, `OpenOneShot`):** Encrypts and decrypts single-use random-nonce payloads without polluting the subkey cache.
+- **Fail-closed teardown (`Zero`, `ErrZeroed`):** Concurrency-safe, idempotent `(*Cipher).Zero()` detaches the master key schedule, active epoch, and all cached subkeys; subsequent operations fail closed.
+- **Optional `GOEXPERIMENT=simd` acceleration on `amd64`:** Runtime-dispatched AVX-512 (`VAES` + `VPCLMULQDQ`) and AVX2 (`VAES` + `VPCLMULQDQ`) kernels with automatic fallback to Go's standard library `crypto/aes` + `crypto/cipher`.
 
-## Layering
+## Installation
 
-`xaes` owns Layer 1 (the XAES-256-GCM cryptographic primitive, nonce-epoch lifecycle, and subkey cache). Storage wire envelopes, domain-separated additional authenticated data (AAD), and key-commitment headers (Layer 2) remain owned by each consumer.
+```sh
+go get github.com/greatliontech/xaes
+```
+
+## Quick Start
+
+```go
+package main
+
+import (
+	"crypto/rand"
+	"fmt"
+	"log"
+
+	"github.com/greatliontech/xaes"
+)
+
+func main() {
+	key := make([]byte, xaes.KeySize)
+	if _, err := rand.Read(key); err != nil {
+		log.Fatal(err)
+	}
+
+	c, err := xaes.New(key)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer c.Zero()
+
+	aad := []byte("record-v1")
+	var nonceScratch [xaes.NonceSize]byte
+
+	// Appends ciphertext || tag[16] || nonce[24] (len(plaintext) + xaes.Overhead).
+	sealed, err := c.SealAppendNonce(nil, []byte("hello, xaes"), aad, &nonceScratch)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	plaintext, err := c.OpenSuffixNonce(nil, sealed, aad)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(string(plaintext))
+}
+```
+
+## Choosing an API
+
+| Use case | Methods | Subkey cache | Wire format |
+| :--- | :--- | :--- | :--- |
+| Standard encrypt/decrypt with automatic nonces | `SealAppendNonce` / `OpenSuffixNonce` | Uses epoch + cache | `ciphertext \|\| tag[16] \|\| nonce[24]` (`xaes.Overhead` = 40 B) |
+| Custom wire layout with zero-alloc sealing | `NextNonce` + `aead.Seal(dst, nonce[12:24], ...)` | Uses epoch | Caller-defined (`nonce[24]` + `ciphertext \|\| tag[16]`) |
+| Explicit 24-byte nonces with repeated 96-bit `N1` prefixes | `SealWithNonce` / `Open` | Populates/reads 256-slot cache | `ciphertext \|\| tag[16]` (`xaes.TagSize` = 16 B) |
+| Explicit single-use random 24-byte nonces | `SealOneShot` / `OpenOneShot` | Bypasses cache completely | `ciphertext \|\| tag[16]` (`xaes.TagSize` = 16 B) |
+
+## Lifecycle and Security Notes
+
+- **Concurrency:** A `*Cipher` is safe for concurrent use by multiple goroutines across all methods, including concurrent calls to `Zero()`.
+- **In-place buffers:** To reuse an input buffer in place, pass `input[:0]` as `dst` (or `buf[:hdr]` with input at `buf[hdr:]`); otherwise `dst`'s remaining capacity must not overlap the input or `additionalData` (when `dst` has sufficient capacity, invalid overlap with the written output panics, including `SealAppendNonce`'s trailing 24-byte nonce). For `SealAppendNonce`, passing a non-nil `nonceScratch`, `cap(dst)-len(dst) >= len(plaintext)+Overhead`, and `plaintext` aliasing `dst[len(dst):]` encrypts in place with zero allocations. On `ErrOpen`, `Open`, `OpenOneShot`, and `OpenSuffixNonce` may overwrite and zero `dst`'s remaining capacity up to the plaintext length.
+- **Fail-closed teardown:** Call `c.Zero()` when a key is retired. After `Zero()`, `NextNonce`, `SealAppendNonce`, `Open`, `OpenOneShot`, and `OpenSuffixNonce` return `ErrZeroed`; `SealWithNonce` and `SealOneShot` panic (matching `cipher.AEAD.Seal`'s non-error signature).
+- **AAD and key commitment:** Pass domain-separated `additionalData` (such as protocol version, record type, and identifier) to prevent ciphertext transplantation across contexts. Because XAES-256-GCM (like AES-GCM) is not key-committing on its own, protocols requiring key commitment should verify a separate key-commitment tag (for example, an HMAC-SHA256 over a fixed domain label) alongside the ciphertext.
+
+## Optional SIMD Acceleration (`amd64`)
+
+- **Default build (`!goexperiment.simd || !amd64`):** Uses Go's standard library `crypto/aes` and `crypto/cipher`.
+- **`GOEXPERIMENT=simd` on `amd64`:** Selects the best kernel at `Cipher` creation time:
+  1. **AVX-512 (`VAES` + `VPCLMULQDQ`)** — single-pass 16-block (`256 B`) stitched CTR + 16-way aggregated GHASH.
+  2. **AVX2 (`VAES` + `VPCLMULQDQ`)** — single-pass 8-block (`128 B`) stitched CTR + 8-way aggregated GHASH with zero AVX-512/ZMM/EVEX instructions.
+  3. **Standard-library fallback** — used automatically on CPUs without `VAES`/`VPCLMULQDQ` or when `GODEBUG=simd=0` is set.
+
+Every SIMD entry point executes `VZEROUPPER` (`archsimd.ClearAVXUpperBits()`) before returning.
+
+## Errors
+
+All sentinel errors are immutable values of type `xaes.Error` and can be checked with `errors.Is`:
+
+| Sentinel | Meaning |
+| :--- | :--- |
+| `ErrInvalidKeySize` | Master key length passed to `New` is not `KeySize` (32 bytes) |
+| `ErrInvalidNonceSize` | Nonce length passed to `Open` or `OpenOneShot` is not `NonceSize` (24 bytes) |
+| `ErrOpen` | Authentication failed or `OpenSuffixNonce` input is shorter than `Overhead` (40 bytes) |
+| `ErrZeroed` | Operation attempted on a `Cipher` after `Zero()` |
+
+## Testing
+
+```sh
+# Standard build
+go test -race -count=1 ./...
+
+# Optional amd64 SIMD build
+GOEXPERIMENT=simd go test -race -count=1 ./...
+```
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -1488,5 +1489,109 @@ func FuzzXAESDifferentialAndUntrustedOpen(f *testing.F) {
 		_, _ = c.Open(nil, nonce[:], untrusted, aad)
 		_, _ = c.OpenOneShot(nil, nonce[:], untrusted, aad)
 		_, _ = c.OpenSuffixNonce(nil, untrusted, aad)
+	})
+}
+
+func TestSentinelErrors(t *testing.T) {
+	sentinels := []struct {
+		err  Error
+		want string
+	}{
+		{ErrInvalidKeySize, "xaes: invalid key size"},
+		{ErrInvalidNonceSize, "xaes: invalid nonce size"},
+		{ErrOpen, "xaes: message authentication failed"},
+		{ErrZeroed, "xaes: cipher has been zeroed"},
+	}
+	for i, tc := range sentinels {
+		var err error = tc.err
+		if got := err.Error(); got != tc.want {
+			t.Fatalf("Error() = %q, want %q", got, tc.want)
+		}
+		wrapped := fmt.Errorf("context: %w", tc.err)
+		if !errors.Is(wrapped, tc.err) {
+			t.Fatalf("errors.Is(wrapped, %v) = false", tc.err)
+		}
+		if errors.Is(errors.New(tc.want), tc.err) {
+			t.Fatalf("errors.New(%q) unexpectedly matched sentinel %v", tc.want, tc.err)
+		}
+		for j, other := range sentinels {
+			if i != j && errors.Is(tc.err, other.err) {
+				t.Fatalf("distinct sentinels %v and %v matched", tc.err, other.err)
+			}
+		}
+	}
+}
+
+func TestSealAppendNonceSuffixOverlapPanics(t *testing.T) {
+	c, err := New(bytes.Repeat([]byte{0x42}, KeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Zero()
+
+	expectOverlapPanic := func(t *testing.T, name string, fn func()) {
+		t.Helper()
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatalf("%s: expected overlap panic, got none", name)
+			}
+		}()
+		fn()
+	}
+
+	t.Run("aad-in-nonce-trailer", func(t *testing.T) {
+		buf := make([]byte, 100)
+		for i := range buf {
+			buf[i] = byte(i + 1)
+		}
+		// plainLen=16 -> ct||tag occupies [0:32], trailing nonce occupies [32:56].
+		aad := buf[32:56]
+		origAAD := bytes.Clone(aad)
+		plain := bytes.Repeat([]byte{0xaa}, 16)
+		var ns [NonceSize]byte
+		expectOverlapPanic(t, "aad-in-nonce-trailer", func() {
+			_, _ = c.SealAppendNonce(buf[:0], plain, aad, &ns)
+		})
+		if !bytes.Equal(aad, origAAD) {
+			t.Fatalf("aad was clobbered before overlap panic")
+		}
+	})
+
+	t.Run("plaintext-in-nonce-trailer", func(t *testing.T) {
+		buf := make([]byte, 100)
+		for i := range buf {
+			buf[i] = byte(i + 1)
+		}
+		// plainLen=16 -> ct||tag occupies [0:32], trailing nonce occupies [32:56].
+		plain := buf[32:48]
+		origPlain := bytes.Clone(plain)
+		var ns [NonceSize]byte
+		expectOverlapPanic(t, "plaintext-in-nonce-trailer", func() {
+			_, _ = c.SealAppendNonce(buf[:0], plain, []byte("aad"), &ns)
+		})
+		if !bytes.Equal(plain, origPlain) {
+			t.Fatalf("plaintext was clobbered before overlap panic")
+		}
+	})
+
+	t.Run("prefixed-in-place-allowed", func(t *testing.T) {
+		const hdr = 12
+		buf := make([]byte, hdr+16+Overhead)
+		copy(buf[:hdr], "header-12345")
+		copy(buf[hdr:hdr+16], "0123456789abcdef")
+		aad := buf[:hdr]
+		var ns [NonceSize]byte
+		out, err := c.SealAppendNonce(buf[:hdr], buf[hdr:hdr+16], aad, &ns)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.OpenSuffixNonce(nil, out[hdr:], aad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "0123456789abcdef" {
+			t.Fatalf("got %q, want 0123456789abcdef", got)
+		}
 	})
 }

@@ -1,19 +1,31 @@
 // Package xaes implements C2SP XAES-256-GCM (https://c2sp.org/XAES-256-GCM)
-// extended-nonce authenticated encryption, paired with an amortized CSPRNG
-// nonce-epoch sealer and a 256-slot 4-probe lock-free subkey cache for
-// concurrent multi-stream and multi-file readers.
+// extended-nonce authenticated encryption in pure Go with zero external
+// dependencies.
+//
+// Each [Cipher] wraps a 256-bit master key and provides:
+//
+//   - [Cipher.SealAppendNonce] and [Cipher.OpenSuffixNonce] for automatic
+//     192-bit nonce generation and a self-contained ciphertext || tag || nonce
+//     wire format.
+//   - [Cipher.NextNonce] for zero-allocation encryption into custom wire
+//     layouts via the returned [cipher.AEAD].
+//   - [Cipher.SealWithNonce] and [Cipher.Open] for explicit 24-byte nonces
+//     backed by a per-Cipher 256-slot lock-free subkey cache.
+//   - [Cipher.SealOneShot] and [Cipher.OpenOneShot] for single-use random
+//     nonces that bypass the subkey cache.
+//   - [Cipher.Zero] for concurrency-safe, fail-closed teardown.
 //
 // When built with GOEXPERIMENT=simd on amd64, xaes accelerates subkey
 // derivation and AES-256-GCM bulk encryption/decryption with runtime-dispatched
-// 512-bit AVX-512 (VAES + VPCLMULQDQ) and 256-bit AVX2 (VAES + VPCLMULQDQ, e.g.
-// Intel Lunar Lake / Arrow Lake / Alder Lake) vector kernels, falling back
-// seamlessly to Go's standard library crypto/aes + crypto/cipher kernel when
-// built without GOEXPERIMENT=simd or on CPUs without VAES/VPCLMULQDQ.
+// AVX-512 and AVX2 (VAES + VPCLMULQDQ) kernels, falling back automatically to
+// Go's standard library crypto/aes + crypto/cipher implementation when built
+// without GOEXPERIMENT=simd, under GODEBUG=simd=0, or on CPUs without VAES and
+// VPCLMULQDQ.
 //
-// Layering boundary: this package provides the cryptographic primitive and
-// subkey/nonce lifecycle (Layer 1). Storage wire envelopes, domain-separated
-// additional authenticated data (AAD), and key-commitment headers (Layer 2)
-// remain owned by each consumer.
+// Applications supply their own wire framing and domain-separated additional
+// authenticated data (AAD). Because XAES-256-GCM (like AES-GCM) is not
+// key-committing on its own, protocols that require key commitment should
+// authenticate an explicit key-commitment value alongside their ciphertext.
 package xaes
 
 import (
@@ -21,11 +33,11 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 )
 
 const (
@@ -46,18 +58,24 @@ const (
 	openCacheSlots = 256
 )
 
-var (
+// Error is an immutable sentinel error returned by package xaes.
+type Error string
+
+// Error implements the error interface.
+func (e Error) Error() string { return string(e) }
+
+const (
 	// ErrInvalidKeySize reports a master key whose length is not KeySize (32 bytes).
-	ErrInvalidKeySize = errors.New("xaes: invalid key size")
+	ErrInvalidKeySize Error = "xaes: invalid key size"
 
 	// ErrInvalidNonceSize reports a nonce whose length is not NonceSize (24 bytes).
-	ErrInvalidNonceSize = errors.New("xaes: invalid nonce size")
+	ErrInvalidNonceSize Error = "xaes: invalid nonce size"
 
 	// ErrOpen reports ciphertext authentication failure or truncated trailer input.
-	ErrOpen = errors.New("xaes: message authentication failed")
+	ErrOpen Error = "xaes: message authentication failed"
 
 	// ErrZeroed reports an operation attempted on a Cipher after Zero.
-	ErrZeroed = errors.New("xaes: cipher has been zeroed")
+	ErrZeroed Error = "xaes: cipher has been zeroed"
 )
 
 type cachedGCM struct {
@@ -310,13 +328,16 @@ func (c *Cipher) gcmForPrefixWithBackend(b *cipherBackend, prefix [12]byte) ciph
 // SealWithNonce encrypts and authenticates plaintext with an explicit 24-byte
 // nonce per C2SP XAES-256-GCM, appending ciphertext || tag[16] to dst and
 // returning the updated slice. Like cipher.AEAD.Seal, SealWithNonce panics if
-// len(nonce) != NonceSize or if c has been zeroed. To reuse plaintext's storage
-// for the encrypted output, pass plaintext[:0] as dst; otherwise dst's
-// remaining capacity must not overlap plaintext.
+// len(nonce) != NonceSize, if c has been zeroed, or if dst has sufficient
+// capacity and the appended output invalidly overlaps plaintext or overlaps
+// additionalData. To reuse plaintext's storage for the encrypted output, pass
+// plaintext[:0] as dst (or dst = buf[:hdr] with plaintext at buf[hdr:]);
+// otherwise dst's remaining capacity must not overlap plaintext or
+// additionalData.
 func (c *Cipher) SealWithNonce(dst, nonce, plaintext, additionalData []byte) []byte {
 	b := c.backend.Load()
 	if b == nil {
-		panic("xaes: cipher has been zeroed")
+		panic(ErrZeroed.Error())
 	}
 	if len(nonce) != NonceSize {
 		panic("xaes: incorrect nonce length given to SealWithNonce")
@@ -327,7 +348,12 @@ func (c *Cipher) SealWithNonce(dst, nonce, plaintext, additionalData []byte) []b
 
 // Open authenticates and decrypts ciphertext (carrying a trailing 16-byte GCM
 // tag) using the 24-byte XAES-256-GCM nonce and additionalData, appending the
-// plaintext to dst. It returns ErrZeroed if c has been zeroed,
+// plaintext to dst. To reuse ciphertext's storage for the decrypted output,
+// pass ciphertext[:0] as dst (or dst = buf[:hdr] with ciphertext at buf[hdr:]);
+// otherwise dst's remaining capacity must not overlap ciphertext or
+// additionalData (invalid overlap with the written output panics). Even if Open
+// fails with ErrOpen, dst's remaining capacity up to the plaintext length may
+// be overwritten and zeroed. It returns ErrZeroed if c has been zeroed,
 // ErrInvalidNonceSize if len(nonce) != NonceSize, and ErrOpen if authentication
 // fails.
 func (c *Cipher) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
@@ -350,8 +376,11 @@ func (c *Cipher) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, er
 // nonce per C2SP XAES-256-GCM, appending ciphertext || tag[16] to dst and
 // returning the updated slice without reading or populating the subkey cache.
 // Like SealWithNonce, SealOneShot panics if c has been zeroed, if
-// len(nonce) != NonceSize, or if dst's remaining capacity invalidly overlaps
-// plaintext or additionalData.
+// len(nonce) != NonceSize, or if dst has sufficient capacity and the appended
+// output invalidly overlaps plaintext or overlaps additionalData. To reuse
+// plaintext's storage for the encrypted output, pass plaintext[:0] as dst (or
+// dst = buf[:hdr] with plaintext at buf[hdr:]); otherwise dst's remaining
+// capacity must not overlap plaintext or additionalData.
 //
 // SealOneShot is intended for single-use-nonce payloads (such as large stream
 // frames with random 192-bit nonces) whose 96-bit N1 prefix will not repeat and
@@ -359,7 +388,7 @@ func (c *Cipher) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, er
 func (c *Cipher) SealOneShot(dst, nonce, plaintext, additionalData []byte) []byte {
 	b := c.backend.Load()
 	if b == nil {
-		panic("xaes: cipher has been zeroed")
+		panic(ErrZeroed.Error())
 	}
 	if len(nonce) != NonceSize {
 		panic("xaes: incorrect nonce length given to SealOneShot")
@@ -370,8 +399,14 @@ func (c *Cipher) SealOneShot(dst, nonce, plaintext, additionalData []byte) []byt
 // OpenOneShot authenticates and decrypts ciphertext (carrying a trailing
 // 16-byte GCM tag) using the 24-byte XAES-256-GCM nonce and additionalData,
 // appending the plaintext to dst without reading or populating the subkey
-// cache. It returns ErrZeroed if c has been zeroed, ErrInvalidNonceSize if
-// len(nonce) != NonceSize, and ErrOpen if authentication fails.
+// cache. To reuse ciphertext's storage for the decrypted output, pass
+// ciphertext[:0] as dst (or dst = buf[:hdr] with ciphertext at buf[hdr:]);
+// otherwise dst's remaining capacity must not overlap ciphertext or
+// additionalData (invalid overlap with the written output panics). Even if
+// OpenOneShot fails with ErrOpen, dst's remaining capacity up to the plaintext
+// length may be overwritten and zeroed. It returns ErrZeroed if c has been
+// zeroed, ErrInvalidNonceSize if len(nonce) != NonceSize, and ErrOpen if
+// authentication fails.
 func (c *Cipher) OpenOneShot(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
 	b := c.backend.Load()
 	if b == nil {
@@ -385,15 +420,26 @@ func (c *Cipher) OpenOneShot(dst, nonce, ciphertext, additionalData []byte) ([]b
 
 // SealAppendNonce mints a fresh 24-byte nonce via NextNonce, seals plaintext
 // with additionalData, and appends ciphertext[len(plaintext)] || tag[16] ||
-// nonce[24] onto dst. Passing a caller-owned nonceScratch avoids escaping a
-// 24-byte nonce buffer across the cipher.AEAD interface call; passing nil is
-// valid and allocates temporary scratch if needed. When cap(dst)-len(dst) >=
-// len(plaintext)+Overhead and plaintext aliases dst[len(dst):], encryption
-// executes in place with zero allocations. Returns ErrZeroed if c has been
-// zeroed.
+// nonce[24] onto dst. Passing a non-nil caller-owned nonceScratch avoids
+// escaping a 24-byte nonce buffer across the cipher.AEAD interface call;
+// passing nil is valid and allocates temporary scratch. When nonceScratch !=
+// nil, cap(dst)-len(dst) >= len(plaintext)+Overhead, and plaintext aliases
+// dst[len(dst):], encryption executes in place with zero allocations. Otherwise
+// dst's remaining capacity must not overlap plaintext or additionalData: when
+// dst has sufficient capacity, invalid overlap with the appended output
+// (including the trailing 24-byte nonce) panics. Returns ErrZeroed if c has
+// been zeroed.
 func (c *Cipher) SealAppendNonce(dst, plaintext, additionalData []byte, nonceScratch *[NonceSize]byte) ([]byte, error) {
 	if c.sealCur.Load() == nil {
 		return nil, ErrZeroed
+	}
+	avail := cap(dst) - len(dst)
+	hasCap := avail >= Overhead && avail-Overhead >= len(plaintext)
+	if hasCap {
+		outFull := dst[len(dst) : len(dst)+len(plaintext)+Overhead]
+		if inexactOverlap(outFull, plaintext) || anyOverlap(outFull, additionalData) {
+			panic("xaes: invalid buffer overlap")
+		}
 	}
 	ns := nonceScratch
 	if ns == nil {
@@ -403,8 +449,8 @@ func (c *Cipher) SealAppendNonce(dst, plaintext, additionalData []byte, nonceScr
 	if err != nil {
 		return nil, err
 	}
-	need := len(dst) + len(plaintext) + Overhead
-	if cap(dst) < need {
+	if !hasCap {
+		need := len(dst) + len(plaintext) + Overhead
 		grown := make([]byte, len(dst), need)
 		copy(grown, dst)
 		dst = grown
@@ -416,9 +462,13 @@ func (c *Cipher) SealAppendNonce(dst, plaintext, additionalData []byte, nonceScr
 
 // OpenSuffixNonce authenticates and decrypts sealed (formatted as
 // ciphertext || tag[16] || nonce[24]) with additionalData and appends the
-// plaintext onto dst. Passing dst = sealed[:0] decrypts in place with zero
-// allocations. Returns ErrZeroed if c has been zeroed, or ErrOpen on truncated
-// input or authentication failure.
+// plaintext onto dst. Passing dst = sealed[:0] (or dst = buf[:hdr] with sealed
+// at buf[hdr:]) decrypts in place with zero allocations; otherwise dst's
+// remaining capacity must not overlap sealed's ciphertext||tag prefix or
+// additionalData (invalid overlap with the written output panics). Even if
+// OpenSuffixNonce fails with ErrOpen, dst's remaining capacity up to the
+// plaintext length may be overwritten and zeroed. Returns ErrZeroed if c has
+// been zeroed, or ErrOpen on truncated input or authentication failure.
 func (c *Cipher) OpenSuffixNonce(dst, sealed, additionalData []byte) ([]byte, error) {
 	if c.backend.Load() == nil {
 		return nil, ErrZeroed
@@ -428,4 +478,17 @@ func (c *Cipher) OpenSuffixNonce(dst, sealed, additionalData []byte) ([]byte, er
 	}
 	ctEnd := len(sealed) - NonceSize
 	return c.Open(dst, sealed[ctEnd:], sealed[:ctEnd], additionalData)
+}
+
+func anyOverlap(x, y []byte) bool {
+	return len(x) > 0 && len(y) > 0 &&
+		uintptr(unsafe.Pointer(unsafe.SliceData(x))) <= uintptr(unsafe.Pointer(unsafe.SliceData(y)))+uintptr(len(y)-1) &&
+		uintptr(unsafe.Pointer(unsafe.SliceData(y))) <= uintptr(unsafe.Pointer(unsafe.SliceData(x)))+uintptr(len(x)-1)
+}
+
+func inexactOverlap(x, y []byte) bool {
+	if len(x) == 0 || len(y) == 0 || unsafe.SliceData(x) == unsafe.SliceData(y) {
+		return false
+	}
+	return anyOverlap(x, y)
 }

@@ -12,12 +12,12 @@ var benchSizes = []struct {
 	bytes int
 }{
 	{"0B", 0},
-	{"48B", 48},    // pando encrypted meta slot state
-	{"64B", 64},    // Raft small command entry
+	{"48B", 48},    // small encrypted metadata slot
+	{"64B", 64},    // small log/command entry
 	{"512B", 512},  // typical medium log record
-	{"4KiB", 4096}, // pando page / 4 KiB block
+	{"4KiB", 4096}, // 4 KiB page / block
 	{"64KiB", 65536},
-	{"1MiB", 1 << 20}, // OLAP / varve batch
+	{"1MiB", 1 << 20}, // large batch payload
 }
 
 //gofresh:pure
@@ -78,7 +78,7 @@ func BenchmarkColdSubkey(b *testing.B) {
 }
 
 // BenchmarkNextNonceDirectAEAD benchmarks the zero-copy NextNonce + cipher.AEAD
-// caller pattern used by custom frame/meta layouts (e.g. pando).
+// caller pattern used by custom frame/record layouts.
 //
 //gofresh:pure
 func BenchmarkNextNonceDirectAEAD(b *testing.B) {

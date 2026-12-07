@@ -10,7 +10,6 @@ import (
 	"encoding/binary"
 	"simd"
 	"simd/archsimd"
-	"unsafe"
 )
 
 type simdTier uint8
@@ -227,19 +226,6 @@ func (b *cipherBackend) openOneShot(dst []byte, nonce *[NonceSize]byte, cipherte
 		return nil, ErrOpen
 	}
 	return ret, nil
-}
-
-func anyOverlap(x, y []byte) bool {
-	return len(x) > 0 && len(y) > 0 &&
-		uintptr(unsafe.Pointer(unsafe.SliceData(x))) <= uintptr(unsafe.Pointer(unsafe.SliceData(y)))+uintptr(len(y)-1) &&
-		uintptr(unsafe.Pointer(unsafe.SliceData(y))) <= uintptr(unsafe.Pointer(unsafe.SliceData(x)))+uintptr(len(x)-1)
-}
-
-func inexactOverlap(x, y []byte) bool {
-	if len(x) == 0 || len(y) == 0 || unsafe.SliceData(x) == unsafe.SliceData(y) {
-		return false
-	}
-	return anyOverlap(x, y)
 }
 
 func sliceForAppend(in []byte, n int) (head, tail []byte) {
