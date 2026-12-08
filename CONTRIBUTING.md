@@ -4,7 +4,7 @@ Thank you for considering contributing to `xaes`.
 
 ## Prerequisites
 
-- Go `1.27` or newer (`xaes` is pure Go with zero external dependencies and builds/tests with `CGO_ENABLED=0`; running `go test -race` requires `CGO_ENABLED=1` and a C compiler)
+- Go `1.27` or newer. `xaes` is pure Go with zero external dependencies, so it builds and tests with `CGO_ENABLED=0` (running `go test -race` requires `CGO_ENABLED=1` and a C compiler).
 
 ## Running Checks Locally
 

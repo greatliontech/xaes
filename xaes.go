@@ -8,11 +8,13 @@
 //     192-bit nonce generation and a self-contained ciphertext || tag || nonce
 //     wire format.
 //   - [Cipher.NextNonce] for zero-allocation encryption into custom wire
-//     layouts via the returned [cipher.AEAD].
+//     layouts via the returned 12-byte-nonce [cipher.AEAD].
 //   - [Cipher.SealWithNonce] and [Cipher.Open] for explicit 24-byte nonces
 //     backed by a per-Cipher 256-slot lock-free subkey cache.
 //   - [Cipher.SealOneShot] and [Cipher.OpenOneShot] for single-use random
 //     nonces that bypass the subkey cache.
+//   - [Cipher.AEAD] and [Cipher.OneShotAEAD] for adapting a Cipher to standard
+//     library [cipher.AEAD] consumers (24-byte nonce, 16-byte tag).
 //   - [Cipher.Zero] for concurrency-safe, fail-closed teardown.
 //
 // When built with GOEXPERIMENT=simd on amd64, xaes accelerates subkey
@@ -104,7 +106,7 @@ type Cipher struct {
 
 // New constructs an XAES-256-GCM Cipher from a 32-byte master key, deriving
 // the CMAC subkey K1 in constant time and initializing the first CSPRNG seal
-// epoch. The caller's key slice is never mutated or retained; the temporary
+// epoch. The caller's key slice is never mutated or retained, and the temporary
 // master-key buffer is zeroed after key schedule expansion.
 func New(key []byte) (*Cipher, error) {
 	return newWithRand(key, rand.Reader)
@@ -187,7 +189,7 @@ func (s *stdlibAEAD) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte
 
 // newStdlibGCM expands a 256-bit subkey into a standard-library AES-256-GCM
 // instance and wipes kx. Because kx has static type *[32]byte, aes.NewCipher
-// cannot fail with KeySizeError; cipher.NewGCM only fails if GODEBUG=fips140=only
+// cannot fail with KeySizeError. cipher.NewGCM only fails if GODEBUG=fips140=only
 // forbids caller-supplied nonces, in which case nil dereference at first use
 // surfaces immediately without dead error branches.
 func newStdlibGCM(kx *[KeySize]byte) cipher.AEAD {
@@ -271,8 +273,9 @@ func (c *Cipher) rotateSealEpoch(prev *sealEpoch) error {
 // active nonce-epoch sealer, and all 256 cached subkey schedules so c retains
 // no references to key material. Zero is idempotent and safe for concurrent
 // use with all Cipher methods: subsequent calls to Open, OpenOneShot,
-// OpenSuffixNonce, NextNonce, and SealAppendNonce return ErrZeroed, and
-// subsequent calls to SealWithNonce and SealOneShot panic.
+// OpenSuffixNonce, NextNonce, SealAppendNonce, and the Open method of AEAD or
+// OneShotAEAD return ErrZeroed, while subsequent calls to SealWithNonce,
+// SealOneShot, and the Seal method of AEAD or OneShotAEAD panic.
 func (c *Cipher) Zero() {
 	c.sealMu.Lock()
 	defer c.sealMu.Unlock()
@@ -331,8 +334,8 @@ func (c *Cipher) gcmForPrefixWithBackend(b *cipherBackend, prefix [12]byte) ciph
 // len(nonce) != NonceSize, if c has been zeroed, or if dst has sufficient
 // capacity and the appended output invalidly overlaps plaintext or overlaps
 // additionalData. To reuse plaintext's storage for the encrypted output, pass
-// plaintext[:0] as dst (or dst = buf[:hdr] with plaintext at buf[hdr:]);
-// otherwise dst's remaining capacity must not overlap plaintext or
+// plaintext[:0] as dst (or dst = buf[:hdr] with plaintext at buf[hdr:]).
+// Otherwise dst's remaining capacity must not overlap plaintext or
 // additionalData.
 func (c *Cipher) SealWithNonce(dst, nonce, plaintext, additionalData []byte) []byte {
 	b := c.backend.Load()
@@ -349,8 +352,8 @@ func (c *Cipher) SealWithNonce(dst, nonce, plaintext, additionalData []byte) []b
 // Open authenticates and decrypts ciphertext (carrying a trailing 16-byte GCM
 // tag) using the 24-byte XAES-256-GCM nonce and additionalData, appending the
 // plaintext to dst. To reuse ciphertext's storage for the decrypted output,
-// pass ciphertext[:0] as dst (or dst = buf[:hdr] with ciphertext at buf[hdr:]);
-// otherwise dst's remaining capacity must not overlap ciphertext or
+// pass ciphertext[:0] as dst (or dst = buf[:hdr] with ciphertext at buf[hdr:]).
+// Otherwise dst's remaining capacity must not overlap ciphertext or
 // additionalData (invalid overlap with the written output panics). Even if Open
 // fails with ErrOpen, dst's remaining capacity up to the plaintext length may
 // be overwritten and zeroed. It returns ErrZeroed if c has been zeroed,
@@ -379,7 +382,7 @@ func (c *Cipher) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, er
 // len(nonce) != NonceSize, or if dst has sufficient capacity and the appended
 // output invalidly overlaps plaintext or overlaps additionalData. To reuse
 // plaintext's storage for the encrypted output, pass plaintext[:0] as dst (or
-// dst = buf[:hdr] with plaintext at buf[hdr:]); otherwise dst's remaining
+// dst = buf[:hdr] with plaintext at buf[hdr:]). Otherwise dst's remaining
 // capacity must not overlap plaintext or additionalData.
 //
 // SealOneShot is intended for single-use-nonce payloads (such as large stream
@@ -400,8 +403,8 @@ func (c *Cipher) SealOneShot(dst, nonce, plaintext, additionalData []byte) []byt
 // 16-byte GCM tag) using the 24-byte XAES-256-GCM nonce and additionalData,
 // appending the plaintext to dst without reading or populating the subkey
 // cache. To reuse ciphertext's storage for the decrypted output, pass
-// ciphertext[:0] as dst (or dst = buf[:hdr] with ciphertext at buf[hdr:]);
-// otherwise dst's remaining capacity must not overlap ciphertext or
+// ciphertext[:0] as dst (or dst = buf[:hdr] with ciphertext at buf[hdr:]).
+// Otherwise dst's remaining capacity must not overlap ciphertext or
 // additionalData (invalid overlap with the written output panics). Even if
 // OpenOneShot fails with ErrOpen, dst's remaining capacity up to the plaintext
 // length may be overwritten and zeroed. It returns ErrZeroed if c has been
@@ -418,10 +421,63 @@ func (c *Cipher) OpenOneShot(dst, nonce, ciphertext, additionalData []byte) ([]b
 	return b.openOneShot(dst, (*[NonceSize]byte)(nonce), ciphertext, additionalData)
 }
 
+type cachedAEAD struct{ c *Cipher }
+
+func (a cachedAEAD) NonceSize() int { return NonceSize }
+func (a cachedAEAD) Overhead() int  { return TagSize }
+func (a cachedAEAD) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
+	return a.c.SealWithNonce(dst, nonce, plaintext, additionalData)
+}
+func (a cachedAEAD) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
+	return a.c.Open(dst, nonce, ciphertext, additionalData)
+}
+
+type oneShotAEAD struct{ c *Cipher }
+
+func (a oneShotAEAD) NonceSize() int { return NonceSize }
+func (a oneShotAEAD) Overhead() int  { return TagSize }
+func (a oneShotAEAD) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
+	return a.c.SealOneShot(dst, nonce, plaintext, additionalData)
+}
+func (a oneShotAEAD) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
+	return a.c.OpenOneShot(dst, nonce, ciphertext, additionalData)
+}
+
+// AEAD returns a standard [cipher.AEAD] view of c with NonceSize() == 24 and
+// Overhead() == 16 (TagSize), delegating Seal and Open to [Cipher.SealWithNonce]
+// and [Cipher.Open].
+//
+// Use AEAD when integrating with APIs typed against [cipher.AEAD] whose 24-byte
+// nonces reuse 96-bit N1 prefixes across messages (such as a per-stream prefix
+// paired with a message counter) so subkey derivation is amortized through c's
+// 256-slot cache. For independent random 24-byte nonces per message, prefer
+// [Cipher.OneShotAEAD] so single-use prefixes do not evict cached subkeys.
+// Panics if c is nil.
+func (c *Cipher) AEAD() cipher.AEAD {
+	if c == nil {
+		panic("xaes: nil Cipher")
+	}
+	return cachedAEAD{c: c}
+}
+
+// OneShotAEAD returns a standard [cipher.AEAD] view of c with NonceSize() == 24
+// and Overhead() == 16 (TagSize), delegating Seal and Open to
+// [Cipher.SealOneShot] and [Cipher.OpenOneShot] without reading or populating
+// c's subkey cache.
+//
+// Use OneShotAEAD when integrating with APIs typed against [cipher.AEAD] that
+// generate a fresh random 24-byte nonce for every message. Panics if c is nil.
+func (c *Cipher) OneShotAEAD() cipher.AEAD {
+	if c == nil {
+		panic("xaes: nil Cipher")
+	}
+	return oneShotAEAD{c: c}
+}
+
 // SealAppendNonce mints a fresh 24-byte nonce via NextNonce, seals plaintext
 // with additionalData, and appends ciphertext[len(plaintext)] || tag[16] ||
 // nonce[24] onto dst. Passing a non-nil caller-owned nonceScratch avoids
-// escaping a 24-byte nonce buffer across the cipher.AEAD interface call;
+// escaping a 24-byte nonce buffer across the cipher.AEAD interface call, while
 // passing nil is valid and allocates temporary scratch. When nonceScratch !=
 // nil, cap(dst)-len(dst) >= len(plaintext)+Overhead, and plaintext aliases
 // dst[len(dst):], encryption executes in place with zero allocations. Otherwise
@@ -463,7 +519,7 @@ func (c *Cipher) SealAppendNonce(dst, plaintext, additionalData []byte, nonceScr
 // OpenSuffixNonce authenticates and decrypts sealed (formatted as
 // ciphertext || tag[16] || nonce[24]) with additionalData and appends the
 // plaintext onto dst. Passing dst = sealed[:0] (or dst = buf[:hdr] with sealed
-// at buf[hdr:]) decrypts in place with zero allocations; otherwise dst's
+// at buf[hdr:]) decrypts in place with zero allocations. Otherwise dst's
 // remaining capacity must not overlap sealed's ciphertext||tag prefix or
 // additionalData (invalid overlap with the written output panics). Even if
 // OpenSuffixNonce fails with ErrOpen, dst's remaining capacity up to the
