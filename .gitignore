@@ -1,5 +1,6 @@
 .gomutant/
 benchmarks/
+**/testdata/fuzz/
 *.test
 *.out
 *.prof
